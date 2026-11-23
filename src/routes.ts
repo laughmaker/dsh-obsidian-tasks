@@ -24,6 +24,7 @@ import {
   boardForDate,
   deleteTask,
   editTask,
+  emptyDailySummary,
   inboxNote,
   inboxRelPath,
   isoDate,
@@ -35,6 +36,7 @@ import {
   tasksOfNote,
   timelineFor,
   toggleTask,
+  writeDailySummary,
 } from './board.ts'
 import { noteForDate, shiftDate } from './board.ts'
 import { dayNotes } from './board.ts'
@@ -150,6 +152,7 @@ function snapshot(date: string, vaultName?: string, days = 0): Record<string, un
     date,
     groups,
     inbox,
+    summary: groups.length === 0 || groups[0].date !== date ? emptyDailySummary(ctx.vault, date) : groups[0].summary,
   }
 }
 
@@ -254,6 +257,21 @@ async function dispatch(route: string, req: BoardRequest, res: BoardResponse, ur
   const body = await readJson(req)
   if (body === undefined) {
     sendJson(res, 400, { ok: false, error: 'invalid JSON body' })
+    return
+  }
+
+  // POST /summary {vault, date, file, expectedVersion, action, line?, text?, anchor}
+  if (route === '/summary') {
+    const target = boardContext(str(body, 'vault'))
+    const date = assertDate(str(body, 'date'))
+    const anchor = assertDate(str(body, 'anchor'))
+    const action = str(body, 'action')
+    if (action !== 'add' && action !== 'edit' && action !== 'delete') throw new Error('Invalid summary action')
+    const patch = action === 'add' ? { action, text: str(body, 'text') } as const
+      : action === 'edit' ? { action, line: int(body, 'line'), text: str(body, 'text') } as const
+        : { action, line: int(body, 'line') } as const
+    const savedSummary = writeDailySummary(target.vault, date, str(body, 'file'), str(body, 'expectedVersion'), patch)
+    sendJson(res, 200, { ...snapshot(anchor, target.vault.name, 2), savedSummary })
     return
   }
 

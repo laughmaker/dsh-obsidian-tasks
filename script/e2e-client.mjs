@@ -141,8 +141,16 @@ function installHarness() {
       { file: INBOX_FILE, line: 9, done: true, text: 'old inbox win', version: 'v9' },
     ],
   }
-  const BOARD = { ok: true, vault: 'Sandbox', vaults: VAULTS, date: DATE, groups: [{ date: DATE, file: FILE, tasks: TASKS }, { date: YESTERDAY, file: YFILE, tasks: YTASKS }], inbox: INBOX }
-  const CONFIG = { ok: true, defaultVault: 'Sandbox', vaults: VAULTS }
+  const groups = [
+    { date: DATE, file: FILE, tasks: TASKS, summary: { file: FILE, version: 's1', bullets: [{ line: 12, text: 'Today’s first bullet' }] } },
+    { date: YESTERDAY, file: YFILE, tasks: YTASKS, summary: { file: YFILE, version: 's1', bullets: [{ line: 7, text: 'Yesterday’s bullet' }] } },
+  ]
+  const groupsByVault = { Sandbox: groups, Second: structuredClone(groups) }
+  let config = { ok: true, defaultVault: 'Sandbox', vaults: VAULTS }
+  const board = (date, vault) => ({
+    ok: true, vault, vaults: VAULTS, date, groups: groupsByVault[vault], inbox: INBOX,
+    summary: groupsByVault[vault].find((group) => group.date === date)?.summary ?? { file: `20 Daily/${date}.md`, version: 'missing', bullets: [] },
+  })
   const TIMELINE = {
     ok: true,
     // A fully completed past month (Sep, 6 tasks, 0 open) must still show 6 —
@@ -159,24 +167,37 @@ function installHarness() {
     years: [{ year: '2026', count: 2, total: 9 }],
     tags: [{ tag: 'proj', count: 1 }],
   }
-  const RANGE = { ok: true, groups: BOARD.groups }
-
   // Record every route call so interaction tests can assert what was requested.
   const harness = { errors: [], mounted: false, calls: [], dict: undefined }
   window.__DSH_HARNESS__ = harness
   // Every route the board calls is answered from memory; POSTs are not persisted.
   window.fetch = async (input, init) => {
     const u = typeof input === 'string' ? input : input.url
-    const path = new URL(u, 'http://sandbox.test/').pathname
+    const url = new URL(u, 'http://sandbox.test/')
+    const path = url.pathname
     const method = (init && init.method) || (typeof input === 'string' ? 'GET' : input.method) || 'GET'
     let body
     try { body = init && init.body ? JSON.parse(init.body) : undefined } catch { body = undefined }
     harness.calls.push({ method, path, body })
-    let payload = BOARD
+    let payload = board(body?.anchor ?? url.searchParams.get('date') ?? DATE, body?.vault ?? url.searchParams.get('vault') ?? config.defaultVault)
     if (path.endsWith('/config')) {
-      payload = method === 'POST' ? CONFIG : CONFIG
+      if (method === 'POST') config = { ...config, defaultVault: body.vault }
+      payload = config
     } else if (path.endsWith('/timeline')) payload = TIMELINE
-    else if (path.endsWith('/range')) payload = RANGE
+    else if (path.endsWith('/range')) payload = { ok: true, groups: payload.groups }
+    else if (path.endsWith('/summary')) {
+      const source = groupsByVault[body.vault].find((group) => group.date === body.date)
+      if (!source || body.expectedVersion !== source.summary.version) {
+        return { ok: false, status: 400, text: async () => JSON.stringify({ ok: false, error: 'TASK_CONFLICT' }) }
+      }
+      if (harness.waitForSummary) await harness.waitForSummary
+      const bullets = source.summary.bullets
+      if (body.action === 'add') bullets.push({ line: (bullets.at(-1)?.line ?? 11) + 1, text: body.text })
+      if (body.action === 'edit') bullets.find((bullet) => bullet.line === body.line).text = body.text
+      if (body.action === 'delete') bullets.splice(bullets.findIndex((bullet) => bullet.line === body.line), 1)
+      source.summary.version = `s${Number(source.summary.version.slice(1)) + 1}`
+      payload = { ...board(body.anchor, body.vault), savedSummary: source.summary }
+    }
     return { ok: true, status: 200, text: async () => JSON.stringify(payload) }
   }
 
@@ -292,6 +313,7 @@ async function main() {
   let failed = false
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
+    await page.clock.setFixedTime(new Date(2026, 10, 6, 12))
     const pageErrors = []
     page.on('pageerror', (e) => pageErrors.push(e.message))
     await page.setContent('<!doctype html><html lang="zh"><head></head><body><div id="root"></div></body></html>')
@@ -369,7 +391,7 @@ async function main() {
       // OB_BOARD_FOCUS_ADD=1 focuses the composer and types one character so a
       // shot shows both the enabled Add button fill and the focused underline.
       if (process.env.OB_BOARD_FOCUS_ADD === '1') {
-        const input = page.locator('.ob-rem-add-input')
+        const input = page.locator('.ob-rem-addbar .ob-rem-add-input')
         await input.click()
         await input.fill('d')
         await page.waitForTimeout(150)
@@ -420,7 +442,7 @@ async function main() {
     //     Poison the host token with magenta and prove neither icon follows it.
     //     A real click is required: programmatic .focus() does not paint :focus
     //     in this offscreen browser, so the composer underline would stay clear.
-    const composer = page.locator('.ob-rem-add-input')
+    const composer = page.locator('.ob-rem-addbar .ob-rem-add-input')
     await composer.click()
     await page.waitForTimeout(400)
     const iconColors = await page.evaluate(() => {
@@ -711,8 +733,8 @@ async function main() {
     // 9) Adding with the Inbox target posts inbox:true without a date.
     await page.locator('.ob-rem-navrow', { hasText: 'Inbox' }).click()
     await page.waitForTimeout(120)
-    await page.locator('.ob-rem-add-input').fill('capture this')
-    await page.locator('.ob-rem-add-input').press('Enter')
+    await page.locator('.ob-rem-addbar .ob-rem-add-input').fill('capture this')
+    await page.locator('.ob-rem-addbar .ob-rem-add-input').press('Enter')
     await page.waitForTimeout(160)
     check('添加任务回车后输入框保持焦点', await page.evaluate(() => document.activeElement?.classList.contains('ob-rem-add-input')))
     const addCall = await page.evaluate(() => window.__DSH_HARNESS__.calls.filter((c) => c.path.endsWith('/add')))
@@ -767,7 +789,133 @@ async function main() {
     const resetPersisted = reset.stored === 'blocked' || reset.stored === '248'
     check('双击恢复默认宽度', Math.abs(reset.side - 248) < 1 && resetPersisted, reset)
 
+    // Daily summaries follow the displayed day, and writes keep the add input focused.
+    await page.locator('.ob-rem-navrow', { hasText: 'Today' }).click()
+    const todaySummary = page.locator('[data-summary-date="2026-11-06"]')
+    const summaryAppearance = await todaySummary.evaluate((section) => {
+      const task = section.previousElementSibling.querySelector('.ob-rem-trow')
+      const lastTask = [...section.previousElementSibling.querySelectorAll('.ob-rem-trow')].at(-1)
+      const bullet = section.querySelector('li')
+      const taskText = task.querySelector('.ob-rem-tedit')
+      const bulletText = bullet.querySelector('.ob-rem-tedit')
+      const heading = section.querySelector('h3')
+      const taskAction = task.querySelector('.ob-rem-tmeta > :last-child')
+      const bulletAction = bullet.querySelector('.ob-rem-tmeta button')
+      const taskCard = document.querySelector('.ob-rem-addbar .ob-rem-addcard')
+      const summaryCard = section.querySelector('.ob-rem-addcard')
+      const taskAdd = taskCard.querySelector('.ob-rem-add-submit')
+      const summaryAdd = summaryCard.querySelector('.ob-rem-add-submit')
+      const taskPlus = taskCard.querySelector('.ob-rem-addbtn')
+      const summaryPlus = summaryCard.querySelector('.ob-rem-addbtn')
+      const right = (control) => control.getBoundingClientRect().right
+      const stylesMatch = (first, second, properties) => {
+        const a = getComputedStyle(first)
+        const b = getComputedStyle(second)
+        return properties.every((property) => a[property] === b[property])
+      }
+      return {
+        cardStylesMatch: stylesMatch(taskCard, summaryCard, ['backgroundColor', 'padding', 'borderRadius']),
+        cardRightDelta: right(summaryCard) - right(taskCard),
+        plusStylesMatch: stylesMatch(taskPlus, summaryPlus, ['backgroundColor', 'width', 'height', 'borderRadius']),
+        plusLeftDelta: summaryPlus.getBoundingClientRect().left - taskPlus.getBoundingClientRect().left,
+        rowRightDelta: right(bulletAction) - right(taskAction),
+        addRightDelta: right(summaryAdd) - right(taskAdd),
+        gap: heading.getBoundingClientRect().top - lastTask.getBoundingClientRect().bottom,
+        horizontalDelta: bulletText.getBoundingClientRect().left - taskText.getBoundingClientRect().left,
+        textStylesMatch: getComputedStyle(bulletText).font === getComputedStyle(taskText).font,
+        rowPaddingMatches: getComputedStyle(bullet).paddingBlock === getComputedStyle(task).paddingBlock,
+        marker: getComputedStyle(bullet).listStyleType,
+      }
+    })
+    console.log('[SUMMARY STYLE]', JSON.stringify(summaryAppearance))
+    check('总结与任务间隔 40px，列表对齐并使用任务样式', Math.abs(summaryAppearance.gap - 40) < 0.5
+      && Math.abs(summaryAppearance.horizontalDelta) < 0.5 && summaryAppearance.textStylesMatch
+      && summaryAppearance.rowPaddingMatches && summaryAppearance.marker === 'disc', summaryAppearance)
+    check('总结删除与添加按钮右沿对齐任务对应按钮', Math.abs(summaryAppearance.rowRightDelta) < 0.5
+      && Math.abs(summaryAppearance.addRightDelta) < 0.5, summaryAppearance)
+    check('总结添加卡片和左侧加号与任务添加卡片一致', summaryAppearance.cardStylesMatch && summaryAppearance.plusStylesMatch
+      && Math.abs(summaryAppearance.cardRightDelta) < 0.5 && Math.abs(summaryAppearance.plusLeftDelta) < 0.5, summaryAppearance)
+    const summaryInput = todaySummary.getByRole('textbox', { name: 'Add a summary bullet' })
+    const summaryPlus = todaySummary.getByRole('button', { name: 'Add a summary bullet', exact: true })
+    const summaryCalls = () => page.evaluate(() => window.__DSH_HARNESS__.calls.filter((call) => call.path.endsWith('/summary')).map((call) => call.body))
+    await summaryPlus.click()
+    check('总结加号只聚焦输入框', await summaryInput.evaluate((input) => input === document.activeElement) && (await summaryCalls()).length === 0)
+    await summaryInput.fill('Browser summary')
+    await summaryInput.dispatchEvent('keydown', { key: 'Enter', isComposing: true })
+    check('总结输入法组合期间不提交', (await summaryCalls()).length === 0)
+    await summaryInput.press('Enter')
+    await todaySummary.getByText('Browser summary', { exact: true }).waitFor()
+    check('添加总结后输入清空且保留焦点', await summaryInput.evaluate((input) => input === document.activeElement && input.value === ''))
+    await summaryInput.fill('Second summary')
+    await summaryInput.press('Enter')
+    await todaySummary.getByText('Second summary', { exact: true }).waitFor()
+    await todaySummary.getByText('Browser summary', { exact: true }).click()
+    const summaryEdit = todaySummary.getByRole('textbox', { name: 'Edit summary bullet' })
+    const cancel = todaySummary.getByRole('button', { name: 'Cancel', exact: true })
+    const editRightDelta = await cancel.evaluate((button) => {
+      const section = button.closest('[data-summary-date]')
+      const action = section.previousElementSibling.querySelector('.ob-rem-tmeta > :last-child')
+      return button.getBoundingClientRect().right - action.getBoundingClientRect().right
+    })
+    check('总结编辑取消按钮右沿对齐且没有保存按钮', Math.abs(editRightDelta) < 0.5
+      && await todaySummary.getByRole('button', { name: 'Save', exact: true }).count() === 0, { editRightDelta })
+    await summaryEdit.fill('Revised summary')
+    await summaryEdit.press('Enter')
+    await page.waitForFunction(() => document.querySelector('[aria-label="Edit summary bullet"]')?.readOnly === false)
+    check('总结按回车保存并保留编辑焦点', await summaryEdit.evaluate((input) => input === document.activeElement)
+      && (await summaryCalls()).at(-1)?.text === 'Revised summary')
+    await summaryEdit.press('Escape')
+    await todaySummary.getByText('Revised summary', { exact: true }).waitFor()
+    await todaySummary.locator('li').filter({ hasText: 'Revised summary' }).getByRole('button', { name: 'Delete' }).click()
+    await todaySummary.getByText('Revised summary', { exact: true }).waitFor({ state: 'detached' })
+    const summaryWrites = await summaryCalls()
+    check('连续新增、编辑和删除总结使用最新笔记版本', summaryWrites.map((body) => body.expectedVersion).join(',') === 's1,s2,s3,s4', summaryWrites)
+    await page.locator('.ob-rem-navrow', { hasText: 'All' }).click()
+    await page.locator('[data-summary-date="2026-11-05"]').waitFor()
+    check('多日视图只为有任务的日期显示总结', await page.locator('[data-summary-date]').count() === 2)
+    await page.locator('.ob-rem-navrow', { hasText: 'Inbox' }).click()
+    check('Inbox 无总结', await page.locator('[data-summary-date]').count() === 0)
+    await page.locator('.ob-rem-datepill').click()
+    await page.locator('button[data-iso="2026-11-05"]').click()
+    await page.locator('[data-summary-date="2026-11-05"]').getByText('Yesterday’s bullet').waitFor()
+    await page.locator('.ob-rem-datepill').click()
+    await page.locator('button[data-iso="2026-11-04"]').click()
+    await page.locator('[data-summary-date="2026-11-04"]').getByRole('textbox').waitFor()
+    check('历史日期与无任务日期各显示自己的总结', await page.locator('[data-summary-date]').count() === 1)
+    await page.locator('.ob-rem-navrow', { hasText: 'Today' }).click()
+    await page.evaluate(() => {
+      const fixture = window.__DSH_HARNESS__
+      fixture.waitForSummary = new Promise((resolve) => { fixture.releaseSummary = resolve })
+    })
+    await summaryInput.fill('Delayed today summary')
+    await summaryInput.press('Enter')
+    await page.locator('.ob-rem-datepill').click()
+    await page.locator('button[data-iso="2026-11-05"]').click()
+    const historical = page.locator('[data-summary-date="2026-11-05"]')
+    await historical.getByRole('textbox').fill('Keep this local draft')
+    await page.evaluate(() => window.__DSH_HARNESS__.releaseSummary())
+    await page.waitForTimeout(150)
+    check('旧日期的保存响应不会替换当前日期或草稿', await historical.getByRole('textbox').inputValue() === 'Keep this local draft'
+      && await page.getByText('Delayed today summary', { exact: true }).count() === 0)
+
+    await page.locator('.ob-rem-navrow', { hasText: 'Today' }).click()
+    await page.evaluate(() => {
+      const fixture = window.__DSH_HARNESS__
+      fixture.waitForSummary = new Promise((resolve) => { fixture.releaseSummary = resolve })
+    })
+    await summaryInput.fill('Only in Sandbox')
+    await summaryInput.press('Enter')
+    await page.locator('.ob-rem-vaultselect').selectOption('Second')
+    await summaryInput.fill('Draft in Second')
+    await page.evaluate(() => window.__DSH_HARNESS__.releaseSummary())
+    await page.waitForTimeout(150)
+    check('旧库的保存响应不会替换当前库或草稿', await summaryInput.inputValue() === 'Draft in Second'
+      && await page.getByText('Only in Sandbox', { exact: true }).count() === 0)
+
     // 13) An older Host without inbox support must not promise an Inbox write.
+    await page.locator('.ob-rem-datepill').click()
+    await page.locator('button[data-iso="2026-11-05"]').click()
+    await page.locator('[data-summary-date="2026-11-05"]').waitFor()
     await page.evaluate(() => { window.__DSH_HARNESS__.noInbox = true })
     await page.evaluate(() => {
       const original = window.fetch

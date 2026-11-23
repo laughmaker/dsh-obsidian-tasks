@@ -27,11 +27,26 @@ export interface BoardTask {
   group?: string
 }
 
+export interface DailySummary {
+  file: string
+  version: string
+  bullets: Array<{ line: number; text: string }>
+}
+
+export type SummaryPatch = { action: 'add'; text: string }
+  | { action: 'edit'; line: number; text: string }
+  | { action: 'delete'; line: number }
+
+export function saveDailySummary(vault: string, date: string, anchor: string, summary: DailySummary, patch: SummaryPatch): Promise<BoardSnapshot> {
+  return post<BoardSnapshot>('/summary', { vault, date, anchor, file: summary.file, expectedVersion: summary.version, ...patch })
+}
+
 /** One note's tasks within the board feed. */
 export interface BoardGroup {
   date: string
   file: string
   tasks: BoardTask[]
+  summary?: DailySummary | null
 }
 
 /** One vault selector option, with the layout the board writes through. */
@@ -66,6 +81,8 @@ export interface BoardSnapshot {
   inbox?: { file: string; exists: boolean; tasks: BoardTask[] }
   /** Present after an add: where the task landed. */
   added?: AddedTask
+  summary?: DailySummary | null
+  savedSummary?: DailySummary
 }
 
 /** The selector configuration. */

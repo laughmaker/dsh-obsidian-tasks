@@ -23,13 +23,14 @@ import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
 import { useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
 import {
   addTask, addInboxTask, deleteTask, editTask, fetchBoard, fetchConfig, fetchRange, fetchTimeline,
-  moveTask as moveTaskApi, moveTaskToInbox as moveTaskToInboxApi, setDefaultVault, toggle,
-  type BoardGroup, type BoardSnapshot, type BoardTask, type ConfigSnapshot, type TimelineDay, type TimelineSnapshot, type VaultOption,
+  moveTask as moveTaskApi, moveTaskToInbox as moveTaskToInboxApi, saveDailySummary, setDefaultVault, toggle,
+  type BoardGroup, type BoardSnapshot, type BoardTask, type ConfigSnapshot, type DailySummary as Summary, type SummaryPatch, type TimelineDay, type TimelineSnapshot, type VaultOption,
 } from './api.ts'
 import { LOCALE_NS } from './locales.ts'
 import { parseScheduleToken } from './schedule.ts'
 import { inboxRelPath, noteRelPath } from './paths.ts'
 import { Calendar } from './Calendar.tsx'
+import { DailySummary } from './DailySummary.tsx'
 import { foldDsBotPanelForBoard } from './dsbotHostPanel.ts'
 
 /** The panel id shared by the sidebar entry and this main-slot occupant. */
@@ -962,7 +963,30 @@ export function BoardPage(props: BoardPageProps): ReactNode {
     () => flatVisible.filter((task) => (view.kind === 'completed' ? task.done : showCompleted || !task.done)),
     [flatVisible, showCompleted, view.kind],
   )
-  const displayGroups = useMemo(() => groupTasks(displayTasks, t('group.noHeading')), [displayTasks, t])
+  const displayGroups = useMemo(() => {
+    const byDate = new Map<string, DatedTask[]>()
+    for (const task of displayTasks) {
+      const day = byDate.get(task.date)
+      if (day) day.push(task)
+      else byDate.set(task.date, [task])
+    }
+    return Array.from(byDate, ([date, tasks]) => groupTasks(tasks, t('group.noHeading'))
+      .map((group) => ({ ...group, date }))).flat()
+  }, [displayTasks, t])
+  const summariesByDate = useMemo(() => new Map(listedGroups.map((group) => [group.date, group.summary])), [listedGroups])
+  const dayDate = view.kind === 'today' ? today : view.kind === 'day' ? view.date : undefined
+  const renderSummary = (date: string, summary: Summary | null | undefined): ReactNode => (
+    <DailySummary
+      key={JSON.stringify([vault, date, summary?.file])}
+      date={date}
+      summary={summary}
+      t={t}
+      save={async (base: Summary, patch: SummaryPatch) => {
+        const snap = await run(() => saveDailySummary(vault, date, anchor, base, patch), '')
+        return snap?.savedSummary
+      }}
+    />
+  )
 
   /** The vault option the current selection points at. */
   const vaultOption = useMemo<VaultOption | undefined>(
@@ -1683,8 +1707,8 @@ export function BoardPage(props: BoardPageProps): ReactNode {
                   )
                   : showHidden
                     ? <div className={'ob-rem-empty'}><span className={'ob-rem-empty-title'}>{t('empty.hidden')}</span><button type={'button'} className={'ob-rem-empty-action'} onClick={() => { setShowCompleted(true) }}>{t('pane.showCompleted')}</button></div>
-                    : displayGroups.map(({ heading, tasks }) => (
-                  <div key={heading} className={'ob-rem-group'}>
+                    : displayGroups.map(({ date, heading, tasks }, index) => (
+                  <div key={JSON.stringify([date, heading])} className={'ob-rem-group'}>
                     {/* The Inbox view is already titled, so its group label is noise. */}
                     {((!isDayView && view.kind !== 'inbox') || displayGroups.length > 1) && <div className={'ob-rem-grouplabel'}>{heading}</div>}
                     {tasks.map((task) => {
@@ -1816,8 +1840,13 @@ export function BoardPage(props: BoardPageProps): ReactNode {
                         </div>
                       )
                     })}
+                    {dayDate === undefined && date !== 'inbox' && displayGroups[index + 1]?.date !== date
+                      && snapshot?.vault === vault && (rangeFrom === undefined || lastRangeKey.current === `${vault}:${rangeFrom}:${rangeTo}`)
+                      && renderSummary(date, summariesByDate.get(date))}
                   </div>
                 ))}
+            {dayDate !== undefined && !dataFailed && !loading && snapshot?.vault === vault && snapshot.date === dayDate
+              && renderSummary(dayDate, snapshot.summary)}
           </div>
 
         </div>

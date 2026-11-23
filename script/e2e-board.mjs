@@ -10,7 +10,7 @@
  *
  * Run: node script/e2e-board.mjs   (after `pnpm build`)
  */
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -281,6 +281,28 @@ check('task left the day note', !readFileSync(join(vaultRoot, '20 Daily', '2026-
 
 r = await call('POST', '/dsh-obsidian-tasks/move', { file: '20 Daily/Inbox.md', line: 1, toInbox: true, anchor: DATE, expectedVersion: 'stale' })
 check('stale inbox version is rejected', r.status === 400 && /TASK_CONFLICT/.test(r.json?.error ?? ''), r)
+
+const summaryDate = '2026-03-16'
+const summaryFile = `20 Daily/${summaryDate}.md`
+const summaryPath = join(vaultRoot, summaryFile)
+const summaryRequest = { vault: 'Sandbox', date: summaryDate, file: summaryFile, anchor: DATE }
+const emptyDay = await call('GET', `/dsh-obsidian-tasks/board?vault=Sandbox&date=${summaryDate}`)
+check('empty day exposes a writable summary without creating a file', emptyDay.json?.summary?.version === 'missing' && !existsSync(summaryPath), emptyDay)
+const addedBullet = await call('POST', '/dsh-obsidian-tasks/summary', { ...summaryRequest, action: 'add', text: 'One thought', expectedVersion: 'missing' })
+check('summary save creates only its selected day, keeps anchor and returns the new version', addedBullet.status === 200 && addedBullet.json?.date === DATE
+  && addedBullet.json?.savedSummary.bullets[0]?.text === 'One thought', addedBullet)
+const intact = readFileSync(summaryPath, 'utf8')
+const { version: expectedVersion, bullets: [{ line: summaryLine }] } = addedBullet.json.savedSummary
+const backupPath = join(cfgDir, 'backups')
+const editedBullet = await call('POST', '/dsh-obsidian-tasks/summary', { ...summaryRequest, action: 'edit', line: summaryLine, text: 'Updated thought', expectedVersion })
+check('summary edit backs up the exact old note and replaces only the bullet', editedBullet.status === 200
+  && readFileSync(summaryPath, 'utf8') === intact.replace('- One thought', '- Updated thought')
+  && readdirSync(backupPath).some((name) => name.startsWith('20 Daily__2026-03-16.md.') && readFileSync(join(backupPath, name), 'utf8') === intact))
+const staleSummary = await call('POST', '/dsh-obsidian-tasks/summary', { ...summaryRequest, action: 'delete', line: summaryLine, expectedVersion })
+check('summary delete rejects a stale version', staleSummary.status === 400 && /TASK_CONFLICT/.test(staleSummary.json?.error ?? ''), staleSummary)
+const removedBullet = await call('POST', '/dsh-obsidian-tasks/summary', { ...summaryRequest, action: 'delete', line: summaryLine, expectedVersion: editedBullet.json.savedSummary.version })
+check('summary delete keeps the daily file and heading', removedBullet.status === 200 && removedBullet.json.savedSummary.bullets.length === 0
+  && readFileSync(summaryPath, 'utf8').includes('## Summary'), removedBullet)
 
 rmSync(home, { recursive: true, force: true })
 rmSync(vaultRoot, { recursive: true, force: true })

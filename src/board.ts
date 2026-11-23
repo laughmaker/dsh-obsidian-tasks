@@ -8,8 +8,10 @@
  * request; it is pure vault I/O plus the daily-note conventions.
  * @module dsh-obsidian-tasks/board
  */
-import { basename } from 'node:path'
+import { basename, join } from 'node:path'
 import { createHash } from 'node:crypto'
+import { lstatSync } from 'node:fs'
+import { isSummaryHeading, summarySection, summaryText } from './summary.ts'
 import { loadConfig, persistConfig, resolveVault, type VaultConfig, type TasksConfig } from './config.ts'
 import {
   extractTaskLine,
@@ -328,6 +330,133 @@ function assertNoteVersion(body: string, expectedVersion: string | undefined): v
   }
 }
 
+export interface DailySummary {
+  file: string
+  version: string
+  bullets: Array<{ line: number; text: string }>
+}
+
+interface DailyGroup {
+  date: string
+  file: string
+  tasks: BoardTask[]
+  summary: DailySummary | null
+}
+
+/** Keep symlinked descendants out of the summary write path. */
+function checkSummaryPath(vault: VaultConfig, file: string): void {
+  let path = vault.path
+  for (const part of file.split('/')) {
+    path = join(path, part)
+    const info = lstatSync(path, { throwIfNoEntry: false })
+    if (info === undefined) return
+    if (info.isSymbolicLink()) throw new Error('Summary path contains a symbolic link')
+  }
+}
+
+function summaryOfBody(file: string, body: string): DailySummary | null {
+  const section = summarySection(body)
+  return section === undefined ? null : {
+    file,
+    version: noteVersion(body),
+    bullets: section.bullets.filter(({ text }) => text !== '').map(({ line, text }) => ({ line, text })),
+  }
+}
+
+function dailyGroup(vault: VaultConfig, date: string, abs: string): DailyGroup {
+  const file = relPath(vault, abs)
+  let body: string
+  try { body = readVaultFile(vault, abs) } catch { return { date, file, tasks: [], summary: null } }
+  let summary: DailySummary | null = null
+  if (file !== inboxRelPath(vault)) {
+    try {
+      checkSummaryPath(vault, file)
+      summary = summaryOfBody(file, body)
+    } catch { /* A task feed can still be read when its summary is unavailable. */ }
+  }
+  return { date, file, tasks: tasksOfBody(file, body), summary }
+}
+
+/** A missing day remains virtual until the first summary bullet is added. */
+export function emptyDailySummary(vault: VaultConfig, date: string): DailySummary | null {
+  try {
+    const file = relPath(vault, defaultNoteForDate(vault, date))
+    checkSummaryPath(vault, file)
+    return file === inboxRelPath(vault) ? null : { file, version: 'missing', bullets: [] }
+  } catch { return null }
+}
+
+/** Patch one summary bullet, against the version that supplied its line number. */
+export function writeDailySummary(
+  vault: VaultConfig, date: string, file: string, expectedVersion: string,
+  patch: { action: 'add'; text: string } | { action: 'edit'; line: number; text: string } | { action: 'delete'; line: number },
+): DailySummary {
+  const stamped = assertDate(date)
+  const requested = vaultPath(vault, file)
+  if (file !== relPath(vault, requested) || requested === vaultPath(vault, inboxRelPath(vault))) {
+    throw new Error('Invalid daily summary file')
+  }
+  checkSummaryPath(vault, file)
+  const preferred = noteForDate(vault, stamped)
+  const existing = preferred === requested ? preferred
+    : collectDayNotes(vault).find((note) => note.date === stamped)?.absPath ?? preferred
+  if ((existing ?? defaultNoteForDate(vault, stamped)) !== requested) {
+    throw new Error('TASK_CONFLICT: the daily note changed since it was loaded')
+  }
+  // A file missed by note discovery may still exist (for example, if it is unreadable).
+  const original = existing === undefined && lstatSync(requested, { throwIfNoEntry: false }) === undefined
+    ? undefined : readVaultFile(vault, requested)
+  if ((original === undefined ? 'missing' : noteVersion(original)) !== expectedVersion) {
+    throw new Error('TASK_CONFLICT: note changed since it was loaded')
+  }
+  const body = original ?? newDailyNote(stamped)
+  const section = summarySection(body)
+  if (section === undefined) throw new Error('Summary section is ambiguous or unavailable')
+  const { lines, bullets, heading, end } = section
+  const text = patch.action === 'delete' ? '' : summaryText(patch.text)
+  const cr = body.includes('\r\n') ? '\r' : ''
+  let writtenLine: number | undefined
+  if (patch.action === 'add') {
+    const placeholder = bullets.find((bullet) => bullet.text === '')
+    if (placeholder) {
+      lines[placeholder.line - 1] = `${placeholder.prefix}${text}${lines[placeholder.line - 1].endsWith('\r') ? '\r' : ''}`
+      writtenLine = placeholder.line
+    } else if (heading === undefined) {
+      if (lines.at(-1) === '') lines.pop()
+      if (lines.at(-1)?.trim()) lines.push(cr)
+      lines.push(`## Summary${cr}`, cr, `- ${text}${cr}`, '')
+      writtenLine = lines.length - 1
+    } else {
+      let after = bullets.at(-1)?.line ?? end
+      if (bullets.length === 0) {
+        while (after > heading + 1 && !lines[after - 1].trim()) after--
+      }
+      const atEnd = after === lines.length
+      if (atEnd && cr && !lines[after - 1].endsWith('\r')) lines[after - 1] += cr
+      const spacing = bullets.length === 0 && after > heading + 1 ? [cr] : []
+      lines.splice(after, 0, ...spacing, `- ${text}${atEnd ? '' : cr}`)
+      writtenLine = after + spacing.length + 1
+    }
+  } else {
+    const bullet = bullets.find(({ line, text }) => line === patch.line && text !== '')
+    if (!bullet) throw new Error('Invalid daily summary bullet')
+    const index = bullet.line - 1
+    if (patch.action === 'delete') lines.splice(index, 1)
+    else {
+      writtenLine = bullet.line
+      if (text !== bullet.text) lines[index] = `${bullet.prefix}${text}${lines[index].endsWith('\r') ? '\r' : ''}`
+    }
+  }
+  const next = lines.join('\n')
+  const summary = summaryOfBody(file, next)
+  if (summary === null) throw new Error('Summary section is unavailable')
+  if (writtenLine !== undefined && !summary.bullets.some((bullet) => bullet.line === writtenLine && bullet.text === text)) {
+    throw new Error('INVALID_SUMMARY_BULLET: enter one ordinary bullet')
+  }
+  if (next !== original) writeVaultFile(vault, requested, next)
+  return summary
+}
+
 export function tasksOfNote(vault: VaultConfig, absPath: string): BoardTask[] {
   let body: string
   try {
@@ -335,12 +464,16 @@ export function tasksOfNote(vault: VaultConfig, absPath: string): BoardTask[] {
   } catch {
     return []
   }
+  return tasksOfBody(relPath(vault, absPath), body)
+}
+
+function tasksOfBody(file: string, body: string): BoardTask[] {
   const headings = headingsByLine(body)
   const version = noteVersion(body)
   return parseTasks(body).map((t) => {
     const group = headings.get(t.line)
     return {
-      file: relPath(vault, absPath),
+      file,
       line: t.line,
       done: t.done,
       version,
@@ -359,21 +492,20 @@ export function tasksOfNote(vault: VaultConfig, absPath: string): BoardTask[] {
  * @param days - how many days on each side to include (0 = anchor only).
  * @returns tasks grouped by their note, newest anchor first, each with its date.
  */
-export function boardForDate(vault: VaultConfig, date: string, days = 0): Array<{ date: string; file: string; tasks: BoardTask[] }> {
+export function boardForDate(vault: VaultConfig, date: string, days = 0): DailyGroup[] {
   const anchors: string[] = [date]
   for (let d = 1; d <= Math.max(0, days); d++) {
     anchors.push(shiftDate(date, -d))
     anchors.push(shiftDate(date, d))
   }
   const seen = new Set<string>()
-  const out: Array<{ date: string; file: string; tasks: BoardTask[] }> = []
+  const out: DailyGroup[] = []
   for (const day of anchors) {
     if (seen.has(day)) continue
     seen.add(day)
     const abs = noteForDate(vault, day)
     if (!abs) continue
-    const file = relPath(vault, abs)
-    out.push({ date: day, file, tasks: tasksOfNote(vault, abs) })
+    out.push(dailyGroup(vault, day, abs))
   }
   return out
 }
@@ -567,17 +699,17 @@ export function timelineFor(vault: VaultConfig, since?: string): Timeline {
  * @returns one group per day note in the range, ascending by date.
  * @throws when a date is malformed or the range runs backwards.
  */
-export function tasksInRange(vault: VaultConfig, from: string, to: string): Array<{ date: string; file: string; tasks: BoardTask[] }> {
+export function tasksInRange(vault: VaultConfig, from: string, to: string): DailyGroup[] {
   const start = assertDate(from)
   const end = assertDate(to)
   if (start > end) throw new Error(`Invalid date range: "from" (${start}) is after "to" (${end})`)
-  const out: Array<{ date: string; file: string; tasks: BoardTask[] }> = []
+  const out: DailyGroup[] = []
   // The uncapped walk is used here on purpose: the cap in `dayNotes` keeps the
   // newest notes, which would drop the days of an older range.
   for (const note of collectDayNotes(vault)) {
     if (note.date < start) continue
     if (note.date > end) break
-    out.push({ date: note.date, file: relPath(vault, note.absPath), tasks: tasksOfNote(vault, note.absPath) })
+    out.push(dailyGroup(vault, note.date, note.absPath))
   }
   return out
 }
@@ -607,8 +739,17 @@ export function addTask(vault: VaultConfig, date: string, text: string, heading?
   const line = renderTask(text, indent)
   // No explicit heading: file the task under the note's first `##` section
   // (a daily note's `## Today`) instead of trailing past the later sections.
-  const target = heading !== undefined && heading.trim() !== '' ? heading : firstSectionHeading(body)
-  const next = appendTask(body, line, target)
+  const explicitHeading = heading !== undefined && heading.trim() !== ''
+  const target = explicitHeading ? heading : firstSectionHeading(body)
+  const summary = !explicitHeading && target !== undefined && isSummaryHeading(target) ? summarySection(body) : undefined
+  let next: string
+  if (summary?.heading !== undefined) {
+    const cr = body.includes('\r\n') ? '\r' : ''
+    summary.lines.splice(summary.heading, 0, `## Today${cr}`, cr, `${line}${cr}`, cr)
+    next = summary.lines.join('\n')
+  } else {
+    next = appendTask(body, line, target)
+  }
   const backup = writeVaultFile(vault, abs, next)
   const added = parseTasks(next).find((t) => t.text === text.trim())
   return { file: relPath(vault, abs), line: added?.line ?? 0, created: !existing, ...(backup ? { backup } : {}) }

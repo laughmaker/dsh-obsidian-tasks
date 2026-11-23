@@ -24,6 +24,8 @@ import {
   tasksOfNote,
   timelineFor,
   toggleTask,
+  emptyDailySummary,
+  writeDailySummary,
 } from '../src/board.ts'
 import type { VaultConfig } from '../src/config.ts'
 
@@ -37,6 +39,81 @@ beforeEach(() => {
   vault = { name: 'T', path: root, dailyDir: '20 Daily', exclude: ['21 Privates', '.obsidian'] }
 })
 afterEach(() => rmSync(root, { recursive: true, force: true }))
+
+describe('daily summary', () => {
+  const date = '2026-01-02'
+  const file = `20 Daily/${date}.md`
+
+  it('patches one ordinary bullet in an existing section and preserves surrounding Markdown and task counts', () => {
+    const before = ['---', 'tags: [daily]', '---', '## Today', '- [ ] task #work', '## Summary', '', '* First', '- [x] keep checkbox', '', '- Parent', '', '  - nested', '', '```md', '## Summary', '- example', '```', '', '### Details', '- leave alone', ''].join('\r\n')
+    const path = dayNote(root, date)
+    writeFileSync(path, before)
+    const counts = timelineFor(vault, date)
+    const initial = boardForDate(vault, date)[0].summary!
+    expect(initial.bullets).toEqual([{ line: 8, text: 'First' }])
+    const edited = writeDailySummary(vault, date, file, initial.version, { action: 'edit', line: 8, text: 'Changed' })
+    expect(readFileSync(path, 'utf8')).toBe(before.replace('* First', '* Changed'))
+    expect(() => writeDailySummary(vault, date, file, initial.version, { action: 'delete', line: 8 })).toThrow('TASK_CONFLICT')
+    expect(() => writeDailySummary(vault, date, file, edited.version, { action: 'delete', line: 9 })).toThrow('Invalid daily summary bullet')
+    const added = writeDailySummary(vault, date, file, edited.version, { action: 'add', text: 'Next' })
+    const deleted = writeDailySummary(vault, date, file, added.version, { action: 'delete', line: 9 })
+    expect(deleted.bullets).toEqual([{ line: 8, text: 'Changed' }])
+    expect(readFileSync(path, 'utf8')).toBe(before.replace('* First', '* Changed'))
+    expect(timelineFor(vault, date)).toEqual(counts)
+    expect(tasksInRange(vault, date, date)[0].summary).toEqual(deleted)
+  })
+
+  it('creates a dated note on first save and rejects task syntax, out-of-scope files and stale missing versions', () => {
+    expect(emptyDailySummary(vault, date)).toEqual({ file, version: 'missing', bullets: [] })
+    expect(boardForDate(vault, date)).toEqual([])
+    for (const text of ['[ ] task', 'line one\nline two', '- nested', '---', '--']) {
+      expect(() => writeDailySummary(vault, date, file, 'missing', { action: 'add', text })).toThrow('INVALID_SUMMARY_BULLET')
+    }
+    expect(() => writeDailySummary(vault, date, '20 Daily/Inbox.md', 'missing', { action: 'add', text: 'x' })).toThrow()
+    expect(() => writeDailySummary(vault, date, '../outside.md', 'missing', { action: 'add', text: 'x' })).toThrow()
+    const saved = writeDailySummary(vault, date, file, 'missing', { action: 'add', text: 'A note' })
+    expect(readFileSync(dayNote(root, date), 'utf8')).toContain('## Today\n\n## Summary\n\n- A note\n')
+    expect(boardForDate(vault, date)[0]).toMatchObject({ tasks: [], summary: saved })
+    expect(() => writeDailySummary(vault, date, file, 'missing', { action: 'add', text: 'stale' })).toThrow('TASK_CONFLICT')
+  })
+
+  it('reuses a legacy heading and empty bullet while leaving the review section intact', () => {
+    const path = dayNote(root, date)
+    const original = "## 今日总结\n-\n\n## Today's Review\n- Prompt\n"
+    writeFileSync(path, original)
+    const version = noteVersion(original)
+    writeDailySummary(vault, date, file, version, { action: 'add', text: 'done' })
+    const saved = original.replace('-\n', '- done\n')
+    expect(readFileSync(path, 'utf8')).toBe(saved)
+    addTask(vault, date, 'actual task')
+    expect(readFileSync(path, 'utf8')).toBe(`## Today\n\n- [ ] actual task\n\n${saved}`)
+  })
+
+  it.each(['## Summary', 'Summary\n-------', 'Summary\n======='])('honors Setext section boundaries and preserves indentation (%s)', (heading) => {
+    const path = dayNote(root, date)
+    const original = `${heading}\n\n  - First\n  + Second\n\nNotes\n-----\n- Unrelated\n`
+    writeFileSync(path, original)
+    const initial = boardForDate(vault, date)[0].summary!
+    expect(initial.bullets.map(({ text }) => text)).toEqual(['First', 'Second'])
+    expect(() => writeDailySummary(vault, date, file, initial.version, { action: 'edit', line: initial.bullets[0].line, text: '---' })).toThrow('INVALID_SUMMARY_BULLET')
+    expect(readFileSync(path, 'utf8')).toBe(original)
+    const edited = writeDailySummary(vault, date, file, initial.version, { action: 'edit', line: initial.bullets[1].line, text: 'Changed' })
+    expect(readFileSync(path, 'utf8')).toBe(original.replace('  + Second', '  + Changed'))
+    const added = writeDailySummary(vault, date, file, edited.version, { action: 'add', text: 'Third' })
+    expect(added.bullets.map(({ text }) => text)).toEqual(['First', 'Changed', 'Third'])
+    expect(readFileSync(path, 'utf8').endsWith('\nNotes\n-----\n- Unrelated\n')).toBe(true)
+  })
+
+  it('keeps thematic breaks and nested blocks outside editable bullets', () => {
+    const path = dayNote(root, date)
+    const original = '## Summary\n\n- - -\n\n- With children\n  - child\n\n## Next\n'
+    writeFileSync(path, original)
+    expect(boardForDate(vault, date)[0].summary?.bullets).toEqual([])
+    const saved = writeDailySummary(vault, date, file, noteVersion(original), { action: 'add', text: 'New top-level bullet' })
+    expect(saved.bullets.map(({ text }) => text)).toEqual(['New top-level bullet'])
+    expect(readFileSync(path, 'utf8')).toBe(original.replace('child\n', 'child\n\n- New top-level bullet\n'))
+  })
+})
 
 describe('headingsByLine', () => {
   it('maps each line to its nearest heading above', () => {
