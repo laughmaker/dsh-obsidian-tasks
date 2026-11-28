@@ -12,7 +12,7 @@
  * @module dsh-obsidian-tasks/client/BoardPage
  */
 import {
-  useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode,
 } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
@@ -222,11 +222,6 @@ function taskKey(task: { file: string; line: number }): string {
   return `${task.file}:${task.line}`
 }
 
-/** Expose the per-view accent to CSS so active/hover styling stays in one place. */
-function navColorStyle(color: string): CSSProperties {
-  return { '--ob-nav-color': color } as CSSProperties
-}
-
 /** The task text without the tag shown separately as a chip. */
 function textWithoutTag(task: BoardTask): string {
   if (task.tag === undefined) return task.text
@@ -393,6 +388,44 @@ export function BoardPage(props: BoardPageProps): ReactNode {
     setMoveKey(undefined)
     lastCalTriggerRef.current?.focus()
   }, [])
+
+  // A row near the pane's lower edge has more room above its date button.
+  useLayoutEffect(() => {
+    if (calTarget !== 'move') return
+    const anchor = moveCalRef.current
+    const popup = anchor?.querySelector<HTMLDivElement>('.ob-rem-calpop')
+    const pane = anchor?.closest<HTMLDivElement>('.ob-rem-pane')
+    if (anchor == null || popup == null || pane == null) return
+
+    const place = (): void => {
+      const anchorBox = anchor.getBoundingClientRect()
+      const paneBox = pane.getBoundingClientRect()
+      const top = Math.max(0, paneBox.top)
+      const bottom = Math.min(window.innerHeight, paneBox.bottom)
+      const gap = 8
+      const space = Math.max(0, bottom - top - 2 * gap)
+      popup.style.maxHeight = `${space}px`
+      popup.style.overflowY = popup.scrollHeight > space ? 'auto' : ''
+      const height = popup.getBoundingClientRect().height
+      const below = anchorBox.bottom + gap
+      const above = anchorBox.top - gap - height
+      const preferred = below + height <= bottom - gap ? below : above
+      const y = Math.max(top + gap, Math.min(preferred, bottom - gap - height))
+      popup.style.top = `${y - anchorBox.top}px`
+    }
+
+    place()
+    const observer = new ResizeObserver(place)
+    observer.observe(pane)
+    observer.observe(popup)
+    window.addEventListener('scroll', place, true)
+    window.addEventListener('resize', place)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('scroll', place, true)
+      window.removeEventListener('resize', place)
+    }
+  }, [calTarget, moveKey])
 
   // A fresh timeline failure must re-show a previously dismissed status hint.
   useEffect(() => { setStatusDismissed(false) }, [timelineError, refreshSeq])
@@ -1141,7 +1174,7 @@ export function BoardPage(props: BoardPageProps): ReactNode {
       : effectiveAddDate === shift(today, 1)
         ? t('add.tomorrow')
         : `${monthDay(effectiveAddDate, locale)} ${shortWeekday(effectiveAddDate, locale)}`
-  const addPlaceholder = fill(t('add.placeholder'), { date: dueLabel })
+  const addHintId = useId()
 
   // The day the header calendar shows and switches to. Wide views point the
   // calendar at their own period (or today), never at an unrelated old anchor.
@@ -1152,7 +1185,7 @@ export function BoardPage(props: BoardPageProps): ReactNode {
       : view.kind === 'year'
         ? `${view.year}-01-01`
         : today
-  const datePillLabel = t('toolbar.pickDate')
+  const datePillLabel = view.kind === 'today' ? subtitle : t('toolbar.pickDate')
 
   const navItems = [
     { key: 'today' as const, label: t('side.today'), count: countLabel(todayRemaining), icon: 'today' as const, color: '#0a84ff', active: view.kind === 'today', onClick: () => { setView({ kind: 'today' }); setAnchor(today); revealDate(today) } },
@@ -1188,6 +1221,7 @@ export function BoardPage(props: BoardPageProps): ReactNode {
     onAction?: () => void
     retry?: boolean
     dismissible?: boolean
+    overdue?: boolean
   } | undefined = timelineError !== undefined && !statusDismissed
     ? {
       variant: 'alert', icon: 'overdue',
@@ -1201,7 +1235,7 @@ export function BoardPage(props: BoardPageProps): ReactNode {
         title: visibleOpen === 0
           ? fill(t('status.todayWithEarlier'), { n: overdueCount })
           : fill(t('overdue.title'), { n: overdueCount }),
-        hint: t('overdue.hint'),
+        hint: t('overdue.hint'), overdue: true,
         actionLabel: t('status.reviewEarlier'), onAction: () => { setView({ kind: 'overdue' }) },
       }
       : showDoneBanner
@@ -1276,13 +1310,13 @@ export function BoardPage(props: BoardPageProps): ReactNode {
                 key={item.key}
                 type={'button'}
                 className={`ob-rem-railbtn ${item.active ? 'ob-rem-railbtn-active' : ''}`}
-                style={navColorStyle(item.color)}
+                style={{ '--ob-nav-color': item.color } as CSSProperties}
                 title={`${item.label} · ${item.count}`}
                 aria-label={`${item.label} · ${item.count}`}
                 aria-pressed={item.active}
                 onClick={item.onClick}
               >
-                <NavGlyph icon={item.icon} />
+                <span className={'ob-rem-navicon'}><NavGlyph icon={item.icon} /></span>
               </button>
             ))}
             <button
@@ -1293,7 +1327,7 @@ export function BoardPage(props: BoardPageProps): ReactNode {
               onClick={focusAdd}
             >
               <svg viewBox={'0 0 16 16'} width={'14'} height={'14'} aria-hidden={'true'}>
-                <path d={'M8 3.5v9M3.5 8h9'} fill={'none'} stroke={'#fff'} strokeWidth={'1.8'} strokeLinecap={'round'} />
+                <path d={'M8 3.5v9M3.5 8h9'} fill={'none'} stroke={'currentColor'} strokeWidth={'1.8'} strokeLinecap={'round'} />
               </svg>
             </button>
           </div>
@@ -1305,7 +1339,7 @@ export function BoardPage(props: BoardPageProps): ReactNode {
                   key={item.key}
                   type={'button'}
                   className={`ob-rem-navrow ${item.active ? 'ob-rem-navrow-active' : ''}`}
-                  style={navColorStyle(item.color)}
+                  style={{ '--ob-nav-color': item.color } as CSSProperties}
                   aria-pressed={item.active}
                   onClick={item.onClick}
                 >
@@ -1467,73 +1501,73 @@ export function BoardPage(props: BoardPageProps): ReactNode {
         <div className={'ob-rem-content'}>
           <header className={'ob-rem-header'}>
             <div className={'ob-rem-titlewrap'}>
-              <div className={'ob-rem-eyebrow'}>{subtitle}</div>
-              <h1 className={'ob-rem-bigtitle'}>{title}</h1>
-            </div>
-            <div className={'ob-rem-headright'}>
-              <span className={'ob-rem-bigcount'}>{headerCount}</span>
-              <span className={'ob-rem-bigcountlabel'}>{headerCountLabel}</span>
-            </div>
-          </header>
-
-          <div className={'ob-rem-subbar'}>
-            {view.kind !== 'completed' && visibleDone > 0 && (
-              <>
-                <span className={'ob-rem-completed'}>{fill(t('pane.completedCount'), { n: visibleDone })}</span>
-                <button
-                  type={'button'}
-                  className={'ob-rem-linkbtn'}
-                  aria-pressed={showCompleted}
-                  onClick={() => { setShowCompleted((value) => !value) }}
-                >
-                  {showCompleted ? t('pane.hideCompleted') : t('pane.showCompleted')}
-                </button>
-              </>
-            )}
-            {tagFilter !== undefined && (
-              <button type={'button'} className={'ob-rem-tagfilter'} aria-label={t('side.tagClear')} onClick={() => { setTagFilter(undefined) }}>
-                #{tagFilter}
-                <svg viewBox={'0 0 16 16'} width={'9'} height={'9'} aria-hidden={'true'}>
-                  <path d={'M4 4l8 8M12 4l-8 8'} fill={'none'} stroke={'currentColor'} strokeWidth={'2'} strokeLinecap={'round'} />
-                </svg>
-              </button>
-            )}
-            <span className={'ob-rem-grow'} />
-            <div className={'ob-rem-datectl'} ref={headerCalRef}>
-              <button
-                type={'button'}
-                className={'ob-rem-datepill'}
-                onClick={(event) => {
-                  lastCalTriggerRef.current = event.currentTarget
-                  setCalTarget(calTarget === 'header' ? undefined : 'header')
-                }}
-                title={t('toolbar.pickDate')}
-                aria-label={t('toolbar.pickDate')}
-                aria-haspopup={'dialog'}
-                aria-expanded={calTarget === 'header'}
-              >
-                <CalendarIcon />
-                {datePillLabel}
-              </button>
-              {calTarget === 'header' && (
-                <div className={'ob-rem-calpop ob-rem-calpop-right'} role={'dialog'} aria-modal={'true'} aria-label={t('calendar.jump')}>
-                  <Calendar
-                    value={shownDate}
-                    today={today}
-                    locale={calendarLocale}
-                    onChange={(date) => {
-                      revealDate(date)
-                      setAnchor(date)
-                      setView({ kind: 'day', date })
-                      setShowCompleted(true)
-                      closeCalendar()
+              {view.kind !== 'today' && <div className={'ob-rem-eyebrow'}>{subtitle}</div>}
+              <div className={'ob-rem-titleline'}>
+                <h1 className={'ob-rem-bigtitle'}>{title}</h1>
+                <div className={'ob-rem-datectl'} ref={headerCalRef}>
+                  <button
+                    type={'button'}
+                    className={'ob-rem-datepill'}
+                    onClick={(event) => {
+                      lastCalTriggerRef.current = event.currentTarget
+                      setCalTarget(calTarget === 'header' ? undefined : 'header')
                     }}
-                    onClose={closeCalendar}
-                  />
+                    title={t('toolbar.pickDate')}
+                    aria-label={t('toolbar.pickDate')}
+                    aria-haspopup={'dialog'}
+                    aria-expanded={calTarget === 'header'}
+                  >
+                    <CalendarIcon />
+                    {datePillLabel}
+                  </button>
+                  {calTarget === 'header' && (
+                    <div className={'ob-rem-calpop ob-rem-calpop-right'} role={'dialog'} aria-modal={'true'} aria-label={t('calendar.jump')}>
+                      <Calendar
+                        value={shownDate}
+                        today={today}
+                        locale={calendarLocale}
+                        onChange={(date) => {
+                          revealDate(date)
+                          setAnchor(date)
+                          setView({ kind: 'day', date })
+                          setShowCompleted(true)
+                          closeCalendar()
+                        }}
+                        onClose={closeCalendar}
+                      />
+                    </div>
+                  )}
                 </div>
+              </div>
+            </div>
+            <div className={'ob-rem-subbar'}>
+              <span className={'ob-rem-headright'}>
+                <span className={'ob-rem-bigcount'}>{headerCount}</span>
+                <span className={'ob-rem-bigcountlabel'}>{headerCountLabel}</span>
+              </span>
+              {view.kind !== 'completed' && visibleDone > 0 && (
+                <>
+                  <span className={'ob-rem-completed'}>{fill(t('pane.completedCount'), { n: visibleDone })}</span>
+                  <button
+                    type={'button'}
+                    className={'ob-rem-linkbtn'}
+                    aria-pressed={showCompleted}
+                    onClick={() => { setShowCompleted((value) => !value) }}
+                  >
+                    {showCompleted ? t('pane.hideCompleted') : t('pane.showCompleted')}
+                  </button>
+                </>
+              )}
+              {tagFilter !== undefined && (
+                <button type={'button'} className={'ob-rem-tagfilter'} aria-label={t('side.tagClear')} onClick={() => { setTagFilter(undefined) }}>
+                  #{tagFilter}
+                  <svg viewBox={'0 0 16 16'} width={'9'} height={'9'} aria-hidden={'true'}>
+                    <path d={'M4 4l8 8M12 4l-8 8'} fill={'none'} stroke={'currentColor'} strokeWidth={'2'} strokeLinecap={'round'} />
+                  </svg>
+                </button>
               )}
             </div>
-          </div>
+          </header>
 
           {/* ── Add-task composer: the one place a task is created ──── */}
           <div className={'ob-rem-addbar'}>
@@ -1554,7 +1588,8 @@ export function BoardPage(props: BoardPageProps): ReactNode {
                 <input
                   ref={addInputRef}
                   className={'ob-rem-add-input'}
-                  placeholder={addPlaceholder}
+                  placeholder={t('add.placeholder')}
+                  aria-describedby={addHintId}
                   aria-label={t('add.label')}
                   value={addText}
                   disabled={composerDisabled}
@@ -1567,6 +1602,16 @@ export function BoardPage(props: BoardPageProps): ReactNode {
                     }
                   }}
                 />
+                <button
+                  type={'button'}
+                  className={'ob-rem-add-submit'}
+                  onClick={onAdd}
+                  disabled={adding || composerDisabled || addText.trim() === ''}
+                >
+                  {adding ? t('add.submitting') : t('add.submit')}
+                </button>
+              </div>
+              <div className={'ob-rem-addmeta'}>
                 <div className={'ob-rem-addtarget'} ref={taskCalRef}>
                   <span className={'ob-rem-addtarget-label'}>{t('add.to')}</span>
                   <button
@@ -1622,7 +1667,7 @@ export function BoardPage(props: BoardPageProps): ReactNode {
                   {calTarget === 'task' && (
                     <div className={'ob-rem-calpop ob-rem-calpop-right'} role={'dialog'} aria-modal={'true'} aria-label={t('calendar.add')}>
                       <Calendar
-                        value={addToInbox ? today : effectiveAddDate}
+                        value={addToInbox ? undefined : effectiveAddDate}
                         today={today}
                         locale={calendarLocale}
                         onChange={(date) => {
@@ -1636,28 +1681,21 @@ export function BoardPage(props: BoardPageProps): ReactNode {
                     </div>
                   )}
                 </div>
-                <button
-                  type={'button'}
-                  className={'ob-rem-add-submit'}
-                  onClick={onAdd}
-                  disabled={adding || composerDisabled || addText.trim() === ''}
-                >
-                  {adding ? t('add.submitting') : t('add.submit')}
-                </button>
+                <div className={'ob-rem-addhint'} id={addHintId}>
+                  <span className={'ob-rem-addhint-path'}>
+                    <span className={'ob-rem-addhint-main'} title={target.file}>{target.failed ? t('add.targetUnknown') : target.file === undefined ? t('add.targetLoading') : fill(t('add.hintFile'), { file: target.file })}</span>
+                    {target.file !== undefined && !target.exists && <span className={'ob-rem-addhint-new'}>{t('add.hintNew')}</span>}
+                  </span>
+                  <span className={'ob-rem-addhint-tip'} title={tokenDate === undefined ? undefined : t('add.tokenDate')}>
+                    {tokenDate === undefined ? t('add.tipShort') : t('add.tokenDateShort')}
+                  </span>
+                </div>
               </div>
-              <div className={'ob-rem-addhint'}>
-                <span className={'ob-rem-addhint-main'}>{target.failed ? t('add.targetUnknown') : target.file === undefined ? t('add.targetLoading') : fill(t('add.hintFile'), { file: target.file })}</span>
-                {target.file !== undefined && !target.exists && <span className={'ob-rem-addhint-new'}>{t('add.hintNew')}</span>}
-                {tokenDate === undefined && <span className={'ob-rem-addhint-tip'}>{t('add.tipShort')}</span>}
-              </div>
-              {tokenDate !== undefined && (
-                <div className={'ob-rem-addhint-token'}>{t('add.tokenDate')}</div>
-              )}
             </div>
           </div>
 
           {statusBar !== undefined && (
-            <div className={`ob-rem-statusbar ob-rem-statusbar-${statusBar.variant}`} role={statusBar.variant === 'alert' ? 'alert' : 'status'}>
+            <div className={`ob-rem-statusbar ob-rem-statusbar-${statusBar.variant}`} data-overdue={statusBar.overdue} role={statusBar.variant === 'alert' ? 'alert' : 'status'}>
               <span className={'ob-rem-statusbar-icon'}><NavGlyph icon={statusBar.icon} /></span>
               <span className={'ob-rem-statusbar-copy'}>
                 <span className={'ob-rem-statusbar-title'}>{statusBar.title}</span>
@@ -1726,7 +1764,7 @@ export function BoardPage(props: BoardPageProps): ReactNode {
                             onClick={() => { onToggle(task, !task.done) }}
                           >
                             <svg viewBox={'0 0 16 16'} width={'11'} height={'11'} aria-hidden={'true'}>
-                              <path d={'M3.5 8.5l3 3 6-7'} fill={'none'} stroke={'#fff'} strokeWidth={'2'} strokeLinecap={'round'} strokeLinejoin={'round'} />
+                              <path d={'M3.5 8.5l3 3 6-7'} fill={'none'} stroke={'currentColor'} strokeWidth={'2'} strokeLinecap={'round'} strokeLinejoin={'round'} />
                             </svg>
                           </button>
                           <div className={'ob-rem-tbody'}>
@@ -1814,7 +1852,7 @@ export function BoardPage(props: BoardPageProps): ReactNode {
                                   {calTarget === 'move' && moveKey === key && (
                                     <div className={'ob-rem-calpop ob-rem-calpop-right'} role={'dialog'} aria-modal={'true'} aria-label={t('calendar.move')}>
                                       <Calendar
-                                        value={task.date === 'inbox' ? today : task.date}
+                                        value={task.date === 'inbox' ? undefined : task.date}
                                         today={today}
                                         locale={calendarLocale}
                                         onChange={(date) => { onMove(task, date) }}

@@ -256,25 +256,25 @@ describe('v0.15 · 吸顶留白、可拖侧栏与旧服务端降级', () => {
     expect(readme).toContain('任务总数')
   })
 
-  it('蓝色 + 与完成勾选使用与 Today 图标相同的饱和蓝', () => {
-    expect(styles).toContain('--ob-today-accent: #0a84ff;')
-    expect(styles).toContain('background: var(--ob-today-accent); color: var(--ob-on-accent); cursor: pointer;')
-    expect(styles).toContain('.ob-rem-addbtn:hover { background: color-mix(in srgb, var(--ob-today-accent) 86%, #000); }')
-    expect(styles).toContain('.ob-rem-check-done { background: var(--ob-today-accent); border-color: var(--ob-today-accent); }')
-    expect(styles).toContain('.ob-rem-railbtn-add { background: var(--ob-today-accent);')
-    expect(board).toContain("color: '#0a84ff'")
+  it('蓝色 + 与完成勾选使用看板蓝，分类图标独立保留原色', () => {
+    expect(styles).toContain('body[data-ds-dark-theme] .ob-rem-page')
+    expect(styles).toContain('background: var(--ob-accent); color: var(--ob-on-accent); cursor: pointer;')
+    expect(styles).toContain('.ob-rem-addbtn:hover { background: var(--ob-action-hover); }')
+    expect(styles).toContain('.ob-rem-check-done { background: var(--ob-accent); border-color: var(--ob-accent); color: var(--ob-on-accent); }')
+    expect(styles).toContain('.ob-rem-railbtn-add { background: var(--ob-accent);')
+    expect(styles).toContain('color: var(--ob-nav-color, var(--ob-accent));')
+    expect(styles).not.toContain('.ob-rem-navrow-active .ob-rem-navicon')
   })
 
-  it('添加按钮与输入下划线用 Today 蓝而非宿主主题色', () => {
-    expect(styles).toContain('color: var(--ob-on-accent); background: var(--ob-today-accent); font: inherit; font-size: 11.5px; font-weight: 650;')
-    expect(styles).toContain('.ob-rem-add-submit:hover:not(:disabled) { background: color-mix(in srgb, var(--ob-today-accent) 86%, #000); }')
-    expect(styles).toContain('outline: none; border-bottom-color: var(--ob-today-accent);')
-    expect(styles).toContain('.ob-rem-add-input:focus-visible { outline: none; border-bottom-color: var(--ob-today-accent); }')
-    expect(styles).not.toContain('border-bottom-color: var(--ob-accent)')
+  it('输入聚焦只加粗同色下划线', () => {
+    expect(styles).toMatch(/\.ob-rem-add-input \{[^}]*border-bottom: 1px solid var\(--ob-border\)/)
+    expect(styles).toContain('.ob-rem-add-input:focus,')
+    expect(styles).not.toContain('.ob-rem-add-input:focus-visible,')
+    expect(styles).not.toMatch(/\.ob-rem-add-input:focus[^}]*border-bottom-color:/)
   })
 
   it('四处分隔线统一使用同一淡色变量', () => {
-    expect(styles).toContain('--ob-border: color-mix(in srgb, var(--dsw-alias-border-l2, #e6e6e6) 65%, transparent);')
+    expect(styles).toContain('--ob-border:')
     expect(styles).toContain('border-left: 1px solid var(--ob-border);')
     expect(styles).toContain('border-bottom: 1px solid var(--ob-border);')
     expect(styles).toContain('border-top: 1px solid var(--ob-border);')
@@ -289,16 +289,24 @@ describe('v0.15 · 吸顶留白、可拖侧栏与旧服务端降级', () => {
     expect(trow).not.toContain('border-radius')
   })
 
-  it('编辑下划线用已完成图标蓝且零布局位移', () => {
-    expect(styles).toContain('.ob-rem-edit-input:focus { box-shadow: inset 0 -1px 0 var(--ob-today-accent); }')
-    expect(styles).toContain('  padding: 0; border-radius: 0; background: transparent; border: 0;')
+  it('编辑共用下划线色且保持零布局位移', () => {
+    const editor = styles.match(/\.ob-rem-edit-input \{([^}]*)\}/)?.[1] ?? ''
+    expect(editor).toContain('border-bottom: 1px solid var(--ob-border);')
+    expect(editor).toContain('padding: 0 0 1px; margin-bottom: -2px;')
+    const focus = styles.match(/\.ob-rem-edit-input:focus \{([^}]*)\}/)?.[1] ?? ''
+    expect(focus).toContain('outline: none;')
+    expect(focus).toContain('box-shadow: none;')
+    expect(focus).toContain('border-bottom-width: 2px;')
+    expect(styles).toContain('.ob-rem-page .ob-rem-add-input:focus { padding-bottom: 2px; }')
+    expect(styles).toContain('.ob-rem-page .ob-rem-edit-input:focus { padding-bottom: 0; }')
+    expect(styles).not.toContain('.ob-rem-edit-input:focus-visible,')
     expect(styles).toContain('.ob-rem-editrow { display: flex; align-items: flex-start; gap: 8px; }')
     expect(styles).not.toContain('padding: 1px 2px 3px')
     expect(styles).not.toContain('.ob-rem-edit-input:focus { border-bottom-color:')
   })
 
   it('侧栏与容器同底色、有左边框、图标统一 15px', () => {
-    expect(styles).toContain('background: var(--dsw-alias-bg-base, #fff);')
+    expect(styles).toContain('background: var(--ob-canvas);')
     expect(styles).toContain('border-left: 1px solid var(--ob-border);')
     expect(styles).toContain('box-sizing: border-box;')
     expect(styles).not.toContain('.ob-rem-side::before')

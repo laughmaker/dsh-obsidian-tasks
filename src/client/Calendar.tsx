@@ -24,8 +24,8 @@ import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
  * Props of the calendar panel.
  */
 export interface CalendarProps {
-  /** Selected day as `YYYY-MM-DD`. */
-  value: string
+  /** Selected day as `YYYY-MM-DD`, if the target already has a date. */
+  value?: string
   /** Today's `YYYY-MM-DD`, used to mark today. */
   today: string
   /** Called with the picked `YYYY-MM-DD` when the user picks a day. */
@@ -173,8 +173,8 @@ function cellLabel(cell: DayCell, locale: 'zh' | 'en'): string {
  *
  * The panel shows a month header with previous/next buttons, a quick-pick row
  * (today / tomorrow / the day after), a Monday-first weekday header and a 6×7
- * grid. Days outside the shown month stay selectable but dimmed; today gets a
- * ring and the selected day is filled with the accent blue. Picking a day
+ * grid. Days outside the shown month stay selectable but dimmed. A dot marks
+ * today, while a blue fill marks the selected day. Picking a day
  * reports it through `onChange` and then dismisses the panel through
  * `onClose`; Escape dismisses it without picking.
  *
@@ -191,7 +191,7 @@ export function Calendar(props: CalendarProps): ReactNode {
 
   // The month the panel shows; starts at the selected day.
   const [view, setView] = useState<{ year: number; month: number }>(() => {
-    const date = parseIso(value)
+    const date = parseIso(value ?? today)
     const anchor = Number.isNaN(date.getTime()) ? parseIso(today) : date
     return { year: anchor.getFullYear(), month: anchor.getMonth() }
   })
@@ -199,7 +199,7 @@ export function Calendar(props: CalendarProps): ReactNode {
   // Follow the selection: when the parent moves `value`, the grid follows it
   // (picking a dimmed day of the neighbouring month jumps there).
   useEffect(() => {
-    const date = parseIso(value)
+    const date = parseIso(value ?? today)
     const anchor = Number.isNaN(date.getTime()) ? parseIso(today) : date
     setView({ year: anchor.getFullYear(), month: anchor.getMonth() })
   }, [today, value])
@@ -243,7 +243,7 @@ export function Calendar(props: CalendarProps): ReactNode {
   const [focusedIso, setFocusedIso] = useState<string>(() => value || today)
 
   // A changed selection moves the tab stop with it.
-  useEffect(() => { setFocusedIso(value) }, [value])
+  useEffect(() => { setFocusedIso(value ?? today) }, [today, value])
 
   // Keep the tab stop on a cell that actually exists in the current grid.
   const activeIso = useMemo<string>(() => {
@@ -347,9 +347,11 @@ export function Calendar(props: CalendarProps): ReactNode {
         <button
           type={'button'}
           className={'ob-rem-cal-title'}
-          aria-label={locale === 'zh' ? '回到选中日期' : 'Jump to the selected date'}
+          aria-label={value === undefined
+            ? (locale === 'zh' ? '回到今天' : 'Jump to today')
+            : (locale === 'zh' ? '回到选中日期' : 'Jump to the selected date') }
           onClick={() => {
-            const date = parseIso(value)
+            const date = parseIso(value ?? today)
             const anchor = Number.isNaN(date.getTime()) ? parseIso(today) : date
             setView({ year: anchor.getFullYear(), month: anchor.getMonth() })
           }}
@@ -439,25 +441,21 @@ export function Calendar(props: CalendarProps): ReactNode {
 /**
  * CSS for the calendar, injected by styles.ts (same string-template style).
  *
- * The rules are scoped to the `ob-rem-cal-*` classes and read the host's theme
- * tokens (`--dsw-alias-*`) with light fallbacks. Derived surfaces use
- * `color-mix()` so they adapt to the host theme without a
- * `prefers-color-scheme` block that could disagree with the host.
+ * The calendar shares the board palette, which follows the host's resolved theme.
  */
 export const calendarCss: string = String.raw`
 .ob-rem-cal {
-  --ob-rem-cal-bg: var(--dsw-alias-bg-layer-1, #ffffff);
-  --ob-rem-cal-bg-soft: color-mix(in srgb, var(--dsw-alias-bg-layer-1, #ffffff) 93%, var(--dsw-alias-label-primary, #1a1a1a));
-  --ob-rem-cal-border: var(--dsw-alias-border-l2, #d8d8dd);
-  --ob-rem-cal-text: var(--dsw-alias-label-primary, #1a1a1a);
-  --ob-rem-cal-text-2: var(--dsw-alias-label-secondary, #6b6b70);
-  --ob-rem-cal-text-3: var(--dsw-alias-label-tertiary, #a1a1a8);
-  --ob-rem-cal-accent: var(--dsw-alias-state-business-primary, #0a84ff);
-  --ob-rem-cal-on-accent: var(--dsw-alias-label-on-color, #ffffff);
+  --ob-rem-cal-bg: var(--ob-popover, #f7f7f8);
+  --ob-rem-cal-bg-soft: color-mix(in srgb, var(--ob-rem-cal-bg), var(--ob-rem-cal-text) 8%);
+  --ob-rem-cal-border: var(--ob-border, #e0e0e0);
+  --ob-rem-cal-text: var(--ob-ink, #292724);
+  --ob-rem-cal-text-2: var(--ob-secondary, #514d47);
+  --ob-rem-cal-text-3: var(--ob-muted, #625d55);
+  --ob-rem-cal-accent: var(--ob-accent, #215cb3);
+  --ob-rem-cal-selected: var(--ob-selected, #e3ecfa);
   box-sizing: border-box;
-  width: 268px; padding: 10px 10px 12px;
-  border-radius: 14px;
-  border: 1px solid var(--ob-rem-cal-border);
+  width: 268px; padding: 12px;
+  border-radius: var(--ob-card-radius, 16px);
   background: var(--ob-rem-cal-bg);
   color: var(--ob-rem-cal-text);
   font: inherit;
@@ -466,46 +464,37 @@ export const calendarCss: string = String.raw`
 }
 .ob-rem-cal, .ob-rem-cal * { box-sizing: border-box; }
 
+.ob-rem-cal-navbtn, .ob-rem-cal-title, .ob-rem-cal-quickbtn, .ob-rem-cal-cell { border-radius: 999px; }
 .ob-rem-cal-head { display: flex; align-items: center; gap: 4px; }
 .ob-rem-cal-navbtn {
   flex: none; width: 26px; height: 26px; padding: 0;
   display: inline-flex; align-items: center; justify-content: center;
-  border: 0; border-radius: 8px; background: transparent;
+  border: 0; background: transparent;
   color: var(--ob-rem-cal-text-2); font: inherit; font-size: 17px; line-height: 1;
   cursor: pointer;
 }
 .ob-rem-cal-navbtn:hover { background: var(--ob-rem-cal-bg-soft); color: var(--ob-rem-cal-text); }
 .ob-rem-cal-title {
   flex: 1; min-width: 0; padding: 4px 0;
-  border: 0; border-radius: 8px; background: transparent;
+  border: 0; background: transparent;
   color: var(--ob-rem-cal-text); font: inherit; font-size: 13px; font-weight: 600;
   text-align: center; cursor: pointer;
 }
 .ob-rem-cal-title:hover { background: var(--ob-rem-cal-bg-soft); }
 
 .ob-rem-cal-quick {
-  display: flex; gap: 2px; margin: 9px 0 9px; padding: 2px;
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--ob-rem-cal-bg-soft) 88%, transparent);
+  display: flex; gap: 4px; margin: 8px 0; padding-bottom: 8px;
+  border-bottom: 1px solid var(--ob-rem-cal-border);
 }
 .ob-rem-cal-quickbtn {
   flex: 1; min-width: 0; padding: 6px 4px;
-  border: 0; border-radius: 7px;
+  border: 0;
   background: transparent; color: var(--ob-rem-cal-text-2);
   font: inherit; font-size: 12px; font-weight: 500;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   cursor: pointer;
-  transition: background 0.12s ease, color 0.12s ease;
 }
-.ob-rem-cal-quickbtn:hover {
-  color: var(--ob-rem-cal-text);
-  background: color-mix(in srgb, var(--ob-rem-cal-bg) 62%, transparent);
-}
-.ob-rem-cal-quickbtn-active {
-  color: var(--ob-rem-cal-accent); font-weight: 650;
-  background: var(--ob-rem-cal-bg);
-  box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
-}
+.ob-rem-cal-quickbtn:hover { background: var(--ob-rem-cal-bg-soft); }
 
 .ob-rem-cal-week { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; margin-bottom: 3px; }
 .ob-rem-cal-weekday {
@@ -518,10 +507,9 @@ export const calendarCss: string = String.raw`
 .ob-rem-cal-row { display: grid; grid-template-columns: repeat(7, 1fr); grid-auto-rows: 28px; gap: 2px; }
 .ob-rem-cal-cellwrap { display: flex; align-items: center; justify-content: center; min-width: 0; }
 .ob-rem-cal-cell {
-  /* Round cells, like the task check circles: a square cell, centred in its
-     column, so the ring and the filled state are true circles. */
-  border: 0; border-radius: 50%; padding: 0;
-  width: 28px; height: 28px; margin: 0 auto;
+  position: relative;
+  border: 0; padding: 0;
+  width: 100%; height: 28px;
   display: inline-flex; align-items: center; justify-content: center;
   background: transparent; color: var(--ob-rem-cal-text);
   font: inherit; font-size: 12px; font-variant-numeric: tabular-nums;
@@ -531,10 +519,15 @@ export const calendarCss: string = String.raw`
 .ob-rem-cal-cell-out { color: var(--ob-rem-cal-text-3); }
 .ob-rem-cal-cell-today {
   color: var(--ob-rem-cal-accent); font-weight: 600;
-  box-shadow: inset 0 0 0 1.5px var(--ob-rem-cal-accent);
 }
-.ob-rem-cal-cell-selected { background: var(--ob-rem-cal-accent); color: var(--ob-rem-cal-on-accent); font-weight: 600; box-shadow: none; }
-.ob-rem-cal-cell-selected:hover { background: var(--ob-rem-cal-accent); color: var(--ob-rem-cal-on-accent); }
+.ob-rem-cal-cell-today::after {
+  content: ''; position: absolute; inset-inline-start: calc(50% - 1.5px); bottom: 3px;
+  width: 3px; height: 3px; border-radius: 50%; background: currentColor;
+}
+.ob-rem-cal-quickbtn-active, .ob-rem-cal-quickbtn-active:hover,
+.ob-rem-cal-cell-selected, .ob-rem-cal-cell-selected:hover {
+  background: var(--ob-rem-cal-selected); color: var(--ob-rem-cal-accent); font-weight: 650;
+}
 
 /* One accent ring for every focusable control in the panel. */
 .ob-rem-cal-navbtn:focus-visible,

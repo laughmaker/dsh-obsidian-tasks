@@ -21,7 +21,7 @@ import { join } from 'node:path'
 import { createRequire } from 'node:module'
 
 const ROOT = new URL('..', import.meta.url).pathname
-const BUNDLE = join(ROOT, 'lib', 'client.js')
+const BUNDLE = process.env.OB_BOARD_CLIENT_BUNDLE ?? join(ROOT, 'lib', 'client.js')
 
 /** A local DSH source checkout, used only to find React UMD / Playwright. */
 const SOURCE = [process.env.DSH_SOURCE, join(homedir(), 'Developer', 'deepseek-harness')]
@@ -116,7 +116,7 @@ function skip(reason) {
  * client context, then expose a `mount()` that renders the real BoardPage.
  * Self-contained on purpose — Playwright serialises this function.
  */
-function installHarness() {
+function installHarness(language = 'en') {
   const DATE = '2026-11-06'
   const YESTERDAY = '2026-11-05'
   const FILE = `20 Daily/${DATE}.md`
@@ -250,7 +250,7 @@ function installHarness() {
     const registered = {}
     const ctx = {
       locale: {
-        bind: () => (key) => (harness.dict && harness.dict.en && harness.dict.en[key]) || key,
+        bind: () => (key) => harness.dict?.[language]?.[key] ?? key,
         register: (_ns, dictionaries) => { harness.dict = dictionaries; return () => {} },
       },
       effect: (fn) => {
@@ -274,7 +274,7 @@ function installHarness() {
     const BoardPage = registered.main
     if (!BoardPage) throw new Error('BoardPage was not registered on the main slot')
     window.ReactDOM.createRoot(document.getElementById('root'))
-      .render(window.React.createElement(BoardPage, { t: (key) => (harness.dict && harness.dict.en && harness.dict.en[key]) || key }))
+      .render(window.React.createElement(BoardPage, { t: (key) => harness.dict?.[language]?.[key] ?? key }))
     harness.mounted = true
   }
 }
@@ -319,7 +319,7 @@ async function main() {
     await page.setContent('<!doctype html><html lang="zh"><head></head><body><div id="root"></div></body></html>')
     await page.addScriptTag({ content: readFileSync(umd.react, 'utf8') })
     await page.addScriptTag({ content: readFileSync(umd.dom, 'utf8') })
-    await page.evaluate(installHarness)
+    await page.evaluate(installHarness, process.env.OB_BOARD_CAPTURE_ONLY === '1' && process.env.OB_BOARD_ZH === '1' ? 'zh' : 'en')
     await page.addScriptTag({ content: readFileSync(BUNDLE, 'utf8') })
     await page.evaluate(() => window.__DSH_HARNESS__.mount())
 
@@ -350,7 +350,9 @@ async function main() {
     // harness has no theme provider).
     if (process.env.OB_BOARD_SCREENSHOT) {
       const shot = process.env.OB_BOARD_SCREENSHOT
-      await page.setViewportSize({ width: 1440, height: 900 })
+      const compact = process.env.OB_BOARD_COMPACT === '1'
+      await page.setViewportSize(compact ? { width: 390, height: 844 } : { width: 1440, height: 900 })
+      await page.locator('.ob-rem-page').waitFor()
       await page.evaluate(() => {
         document.documentElement.style.height = '100%'
         document.body.style.height = '100%'
@@ -359,6 +361,7 @@ async function main() {
         if (root) root.style.height = '100%'
       })
       if (process.env.OB_BOARD_DARK === '1') {
+        await page.evaluate(() => { document.body.setAttribute('data-ds-dark-theme', '') })
         await page.addStyleTag({
           content: `:root {
             --dsw-alias-bg-base: #1c1c1e;
@@ -399,6 +402,51 @@ async function main() {
       await page.waitForTimeout(200)
       await page.screenshot({ path: shot })
       console.log(`[SHOT] ${shot}`)
+      if (process.env.OB_BOARD_CAPTURE_ONLY === '1') {
+        const metrics = await page.evaluate(() => {
+          const board = document.querySelector('.ob-rem-page')
+          const boxes = ['.ob-rem-pane', '.ob-rem-side', '.ob-rem-addcard', '.ob-rem-addbtn', '.ob-rem-add-submit',
+            '.ob-rem-trow', '.ob-rem-summary', '.ob-rem-summary > h3', '.ob-rem-summary .ob-rem-tmeta button',
+            '.ob-rem-summary .ob-rem-addcard', '.ob-rem-summary .ob-rem-addbtn', '.ob-rem-summary .ob-rem-add-submit']
+          const geometry = Object.fromEntries(boxes.map((selector) => {
+            const rect = board.querySelector(selector)?.getBoundingClientRect()
+            return [selector, rect && [rect.x, rect.y, rect.width, rect.height]]
+          }))
+          const sample = (selector, property, pseudo) => getComputedStyle(board.querySelector(selector), pseudo).getPropertyValue(property)
+          const colors = {
+            canvas: getComputedStyle(board).backgroundColor,
+            card: sample('.ob-rem-addcard', 'background-color'),
+            title: sample('.ob-rem-bigtitle', 'color'),
+            heading: sample('.ob-rem-summary h3', 'color'),
+            hint: sample('.ob-rem-addhint-main', 'color'),
+            placeholder: sample('.ob-rem-add-input', 'color', '::placeholder'),
+            plusGlyph: sample('.ob-rem-addbtn', 'color'),
+            plusFill: sample('.ob-rem-addbtn', 'background-color'),
+            inputBorder: sample('.ob-rem-add-input', 'border-bottom-color'),
+            rowIcon: sample('.ob-rem-trow .ob-rem-chip', 'color'),
+            rowIconOpacity: sample('.ob-rem-trow .ob-rem-tmeta', 'opacity'),
+            overdueCue: sample('.ob-rem-statusbar-icon', 'color'),
+            overdueCueBackground: sample('.ob-rem-statusbar-icon', 'background-color'),
+          }
+          const title = board.querySelector('.ob-rem-bigtitle')
+          const titleStyle = getComputedStyle(title)
+          const hitTargets = ['.ob-rem-datepill', '.ob-rem-addcard .ob-rem-addbtn', '.ob-rem-summary .ob-rem-addbtn', '.ob-rem-summary .ob-rem-tmeta button']
+          const centreHits = Object.fromEntries(hitTargets.map((selector) => {
+            const button = board.querySelector(selector)
+            const rect = button?.getBoundingClientRect()
+            return [selector, rect != null && button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))]
+          }))
+          return { geometry, colors, centreHits, typography: {
+            title: title.textContent,
+            family: titleStyle.fontFamily,
+            size: titleStyle.fontSize,
+            lineHeight: titleStyle.lineHeight,
+            overflow: title.scrollWidth > title.clientWidth,
+          }, horizontalOverflow: board.scrollWidth > board.clientWidth }
+        })
+        console.log('[BOARD METRICS]', JSON.stringify(metrics))
+        return
+      }
       if (showTasks) {
         if (process.env.OB_BOARD_EDIT === '1') await page.keyboard.press('Escape')
         await page.locator('.ob-rem-navrow', { hasText: 'Today' }).click()
@@ -437,11 +485,8 @@ async function main() {
     check('折叠图标与导航图标同为 15px',
       Math.abs(surface.glyphW - 15) < 1 && Math.abs(surface.glyphH - 15) < 1, surface)
 
-    // 0a) The + button and the done checkbox must use the Today smart-view
-    //     blue, not the host theme token (which is a pale blue in dark mode).
+    // 0a) The + button and the done checkbox both use the board palette.
     //     Poison the host token with magenta and prove neither icon follows it.
-    //     A real click is required: programmatic .focus() does not paint :focus
-    //     in this offscreen browser, so the composer underline would stay clear.
     const composer = page.locator('.ob-rem-addbar .ob-rem-add-input')
     await composer.click()
     await page.waitForTimeout(400)
@@ -454,28 +499,18 @@ async function main() {
       probe.className = 'ob-rem-check ob-rem-check-done'
       pageEl.appendChild(probe)
       const add = document.querySelector('.ob-rem-addbtn')
-      const navIcon = document.querySelector('.ob-rem-navrow-active .ob-rem-navicon')
+      const navColors = Array.from(document.querySelectorAll('.ob-rem-navicon'), (icon) => getComputedStyle(icon).color)
       // The Add submit button is disabled (grey) while the input is empty, so
-      // probe an enabled stand-in to read its base fill; the input underline
-      // only paints while focused, so focus the real input briefly.
+      // probe an enabled stand-in to read its base fill.
       const submitProbe = document.createElement('div')
       submitProbe.className = 'ob-rem-add-submit'
       pageEl.appendChild(submitProbe)
-      const input = document.querySelector('.ob-rem-add-input')
-      const underline = input ? getComputedStyle(input).borderBottomColor : null
-      const focused = document.activeElement === input
-      const disabled = input ? input.disabled : null
-      if (input) input.blur()
       const out = {
         add: add ? getComputedStyle(add).backgroundColor : null,
         done: getComputedStyle(probe).backgroundColor,
-        nav: navIcon ? getComputedStyle(navIcon).color : null,
+        navColors,
         submit: getComputedStyle(submitProbe).backgroundColor,
-        underline,
-        focused,
-        disabled,
-        // Proves the poison actually took effect on --ob-accent.
-        poisonedAccent: getComputedStyle(pageEl).getPropertyValue('--ob-accent').trim(),
+        boardAccent: getComputedStyle(pageEl).getPropertyValue('--ob-accent').trim(),
       }
       probe.remove()
       submitProbe.remove()
@@ -485,32 +520,56 @@ async function main() {
     })
     await composer.fill('')
     await page.evaluate(() => document.activeElement?.blur())
-    check('+ 与完成勾选跟随 Today 蓝而非宿主主题色',
-      iconColors.poisonedAccent === '#ff00ff'
-        && iconColors.add === iconColors.nav && iconColors.done === iconColors.nav, iconColors)
-    check('添加按钮与输入下划线跟随 Today 蓝（与 + 同色）而非宿主主题色',
-      iconColors.poisonedAccent === '#ff00ff'
-        && iconColors.submit === iconColors.add && iconColors.underline === iconColors.add, iconColors)
+    check('+ 与完成勾选跟随看板蓝而非宿主主题色，六个分类保留原色',
+      iconColors.boardAccent !== '#ff00ff' && iconColors.done === iconColors.add
+        && iconColors.navColors.join('|') === [
+          'rgb(10, 132, 255)', 'rgb(255, 59, 48)', 'rgb(255, 149, 0)',
+          'rgb(142, 142, 147)', 'rgb(90, 90, 95)', 'rgb(52, 199, 89)',
+        ].join('|'), iconColors)
+    check('添加按钮使用独立中性底色，+ 保留看板蓝',
+      /^rgb\(\d+, \d+, \d+\)$/.test(iconColors.submit) && iconColors.submit !== iconColors.add, iconColors)
 
-    // 0a2) All quiet 1px dividers share one colour (the soft vault-row rule).
-    const dividerColors = await page.evaluate(() => {
-      const style = (sel, pseudo) => {
-        const el = document.querySelector(sel)
-        return el ? getComputedStyle(el, pseudo) : null
+    // 0a2) Sample the same three cards and quiet dividers in both host themes.
+    const themeStyles = await page.evaluate(() => {
+      const style = (selector, pseudo) => {
+        const element = document.querySelector(selector)
+        return element ? getComputedStyle(element, pseudo) : null
       }
-      const pick = (s, prop) => s ? s.getPropertyValue(prop) : null
-      return {
-        header: pick(style('.ob-rem-subbar'), 'border-bottom-color'),
-        vault: pick(style('.ob-rem-vaultrow'), 'border-bottom-color'),
-        side: pick(style('.ob-rem-side'), 'border-left-color'),
-        tree: pick(style('.ob-rem-tlchildren'), 'border-left-color'),
-        branch: pick(style('.ob-rem-tlchildren .ob-rem-tlrow', '::before'), 'border-top-color'),
-        tags: pick(style('.ob-rem-tags'), 'border-top-color'),
-      }
+      const sample = () => ({
+        dividers: [
+          style('.ob-rem-header')?.borderBottomColor,
+          style('.ob-rem-vaultrow')?.borderBottomColor,
+          style('.ob-rem-side')?.borderLeftColor,
+          style('.ob-rem-tlchildren')?.borderLeftColor,
+          style('.ob-rem-tlchildren .ob-rem-tlrow', '::before')?.borderTopColor,
+          style('.ob-rem-tags')?.borderTopColor,
+          style('.ob-rem-addbar .ob-rem-add-input')?.borderBottomColor,
+          style('.ob-rem-summary .ob-rem-add-input')?.borderBottomColor,
+        ],
+        selected: style('.ob-rem-tlrow-active')?.boxShadow,
+        cards: ['.ob-rem-addbar .ob-rem-addcard', '.ob-rem-statusbar[data-overdue="true"]', '.ob-rem-summary .ob-rem-addcard']
+          .map((selector) => {
+            const card = style(selector)
+            return { background: card?.backgroundColor, radius: card?.borderTopLeftRadius, border: card?.borderTopWidth }
+          }),
+      })
+      const original = document.body.getAttribute('data-ds-dark-theme')
+      document.body.removeAttribute('data-ds-dark-theme')
+      const light = sample()
+      document.body.setAttribute('data-ds-dark-theme', '')
+      const dark = sample()
+      if (original === null) document.body.removeAttribute('data-ds-dark-theme')
+      else document.body.setAttribute('data-ds-dark-theme', original)
+      return [light, dark]
     })
-    const dividerValues = Object.values(dividerColors)
-    check('四处分隔线统一为同一淡色',
-      dividerValues.every(Boolean) && new Set(dividerValues).size === 1, dividerColors)
+    const sameTranslucentColor = (colors) => new Set(colors).size === 1 && colors[0]?.endsWith(', 0.2)')
+    check('亮暗主题的分隔线、输入下划线与选中日期内描边共用不透明线色',
+      themeStyles.every(({ dividers, selected }) => new Set(dividers).size === 1
+        && /^color\(srgb [\d.]+ [\d.]+ [\d.]+\)$/.test(dividers[0])
+        && selected?.includes(dividers[0])), themeStyles)
+    check('亮暗主题的三张卡片同底色、无外框，圆角均为 16px',
+      themeStyles.every(({ cards }) => sameTranslucentColor(cards.map((card) => card.background))
+        && cards.every((card) => card.radius === '16px' && card.border === '0px')), themeStyles)
 
     // 0b) The timeline tree shows TOTAL tasks, not just the open subset.
     //     The mock year has count=2 / total=3; a fully done month must still
@@ -557,7 +616,9 @@ async function main() {
       const input = document.querySelector('.ob-rem-edit-input')
       const row = document.querySelector('.ob-rem-trow')
       const rect = (el) => el ? (({ x, y, width, height }) => ({ x, y, width, height }))(el.getBoundingClientRect()) : null
-      return { check: rect(check), text: rect(input), row: rect(row) }
+      const text = rect(input)
+      if (text) text.height -= Number.parseFloat(getComputedStyle(input).borderBottomWidth)
+      return { check: rect(check), text, row: rect(row) }
     })
     const near = (a, b, tol = 0.5) => a !== undefined && b !== undefined && Math.abs(a - b) <= tol
     check('进入编辑态勾选圈与文字零位移',
@@ -568,14 +629,22 @@ async function main() {
       near(geomBefore.row?.height, geomAfter.row?.height, 1.5), { geomBefore, geomAfter })
     const editUnderline = await page.evaluate(() => {
       const input = document.querySelector('.ob-rem-edit-input')
-      const doneIcon = document.querySelector('.ob-rem-check-done')
+      const divider = document.querySelector('.ob-rem-header')
       return {
+        borderColor: input ? getComputedStyle(input).borderBottomColor : '',
+        borderWidth: input ? getComputedStyle(input).borderBottomWidth : '',
+        line: divider ? getComputedStyle(divider).borderBottomColor : '',
+        focused: input === document.activeElement,
+        outline: input ? getComputedStyle(input).outlineStyle : '',
         shadow: input ? getComputedStyle(input).boxShadow : '',
-        done: doneIcon ? getComputedStyle(doneIcon).backgroundColor : '',
+        sides: input ? ['Top', 'Right', 'Left'].map((side) => getComputedStyle(input)[`border${side}Width`]) : [],
       }
     })
-    check('编辑下划线与已完成图标同色',
-      editUnderline.shadow.includes('rgb(10, 132, 255)') && editUnderline.done === 'rgb(10, 132, 255)', editUnderline)
+    check('行内编辑聚焦时只加粗统一色的下划线',
+      editUnderline.focused && editUnderline.line !== '' && editUnderline.borderColor === editUnderline.line
+        && editUnderline.borderWidth === '2px'
+        && editUnderline.outline === 'none' && editUnderline.shadow === 'none'
+        && editUnderline.sides.every((side) => side === '0px'), editUnderline)
     // Enter saves without unmounting the editor; each subsequent write must use
     // the version returned by the previous one, including while requests are slow.
     await page.evaluate(() => {
@@ -636,6 +705,69 @@ async function main() {
     })
     check('日期按钮与写入目标胶囊高度均 ≥ 26px', dateButtonBox.pill >= 26 && dateButtonBox.chip >= 26, dateButtonBox)
 
+    // Compact entry keeps all three primary controls on one line.
+    const desktopViewport = page.viewportSize()
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.locator('.ob-rem-page-collapsed').waitFor()
+    const entryState = (browserPage) => browserPage.evaluate(() => {
+      const box = (selector) => document.querySelector(selector).getBoundingClientRect()
+      const controls = ['.ob-rem-addbar .ob-rem-addbtn', '.ob-rem-addbar input', '.ob-rem-addbar .ob-rem-add-submit']
+      const centers = controls.map((selector) => {
+        const { x, y, width, height } = box(selector)
+        const centerY = y + height / 2
+        return { y: centerY, hit: document.querySelector(selector).contains(document.elementFromPoint(x + width / 2, centerY)) }
+      })
+      const card = box('.ob-rem-addbar .ob-rem-addcard')
+      return {
+        centers,
+        card: [card.y, card.height],
+        taskTop: box('.ob-rem-trow').y,
+        targetTop: box('.ob-rem-datechip').y,
+        target: getComputedStyle(document.querySelector('.ob-rem-datechip')).visibility,
+        hint: getComputedStyle(document.querySelector('.ob-rem-addhint')).visibility,
+      }
+    })
+    await page.evaluate(() => {
+      document.activeElement?.blur()
+      document.querySelector('.ob-rem-pane').scrollTop = 0
+      window.scrollTo(0, 0)
+    })
+    const idleEntry = await entryState(page)
+    const plus = await page.locator('.ob-rem-addbar .ob-rem-addbtn').boundingBox()
+    await page.mouse.click(plus.x + plus.width / 2, plus.y + plus.height / 2)
+    await page.keyboard.insertText('tomorrow check @tomorrow')
+    const focusedEntry = await entryState(page)
+    check('390px 首行 +、输入、Add 均命中，日期目标位于次行',
+      focusedEntry.centers.every(({ y, hit }) => hit && y === focusedEntry.centers[0].y)
+        && focusedEntry.targetTop > focusedEntry.centers[0].y, focusedEntry)
+    check('聚焦或解析日期标记不移动录入卡和任务，提示随焦点显示且目标常显',
+      idleEntry.hint === 'hidden' && focusedEntry.hint === 'visible'
+        && idleEntry.target === 'visible' && focusedEntry.target === 'visible'
+        && idleEntry.card.join() === focusedEntry.card.join() && idleEntry.taskTop === focusedEntry.taskTop,
+      { idleEntry, focusedEntry })
+    await composer.fill('')
+    await page.locator('.ob-rem-datechip').click()
+    await page.locator('.ob-rem-targetmenu-date').click()
+    const fitsPane = await page.evaluate(() => {
+      const pane = document.querySelector('.ob-rem-pane').getBoundingClientRect()
+      const calendar = document.querySelector('.ob-rem-addtarget .ob-rem-cal').getBoundingClientRect()
+      return calendar.left >= pane.left && calendar.right <= pane.right
+    })
+    check('390px 写入目标日历完整落在看板主区内', fitsPane)
+    await page.keyboard.press('Escape')
+    await page.setViewportSize(desktopViewport)
+
+    const stats = page.locator('.ob-rem-headright, .ob-rem-completed')
+    const shownStats = await stats.allTextContents()
+    const completedToggle = page.locator('.ob-rem-subbar .ob-rem-linkbtn')
+    const completedRow = page.locator('.ob-rem-trow', { hasText: 'beta' })
+    const shownCompleted = await completedRow.count()
+    await completedToggle.click()
+    check('隐藏已完成只改变列表，页头待办和完成数不变',
+      shownCompleted === 1 && await completedRow.count() === 0
+        && JSON.stringify(await stats.allTextContents()) === JSON.stringify(shownStats))
+    await completedToggle.click()
+
     // 2) Today with overdue work never claims "all done".
     const statusState = await page.evaluate(() => ({
       alert: document.querySelectorAll('.ob-rem-statusbar-alert').length,
@@ -653,6 +785,23 @@ async function main() {
     }))
     check('月视图写入目标指向当月 1 日', monthState.hint.includes('2026-11-01'), monthState)
 
+    const moveButton = page.locator('.ob-rem-chip[aria-haspopup="dialog"]').last()
+    const moveButtonBox = await moveButton.boundingBox()
+    await page.setViewportSize({ width: desktopViewport.width, height: Math.ceil(moveButtonBox.y + moveButtonBox.height + 30) })
+    await moveButton.click()
+    const nearEdgeCalendar = await page.evaluate(() => {
+      const button = document.querySelector('.ob-rem-chip[aria-expanded="true"]').getBoundingClientRect()
+      const pane = document.querySelector('.ob-rem-pane').getBoundingClientRect()
+      const calendar = document.querySelector('.ob-rem-chipwrap .ob-rem-cal').getBoundingClientRect()
+      return {
+        fits: calendar.top >= pane.top && calendar.bottom <= pane.bottom,
+        above: calendar.bottom < button.top,
+      }
+    })
+    check('靠近主区底部的顺延日历向上打开且完整可见', nearEdgeCalendar.fits && nearEdgeCalendar.above, nearEdgeCalendar)
+    await page.keyboard.press('Escape')
+    await page.setViewportSize(desktopViewport)
+
     // 4) Calendar exposes a 6x7 grid, roving focus, arrow keys and Escape.
     await page.locator('.ob-rem-datepill').click()
     const gridState = await page.evaluate(() => ({
@@ -661,9 +810,14 @@ async function main() {
       tabStops: Array.from(document.querySelectorAll('button[data-iso]')).filter((b) => b.tabIndex === 0).length,
       inside: !!document.activeElement && !!document.activeElement.closest('.ob-rem-cal'),
       iso: document.activeElement && document.activeElement.getAttribute('data-iso'),
+      pillButtons: [...document.querySelectorAll('.ob-rem-cal button')]
+        .every((button) => getComputedStyle(button).borderRadius === '999px'),
     }))
+    check('日期格、快捷日期和日历换月按钮共用胶囊圆角', gridState.pillButtons)
     check('日历 6 行 42 格且只有一个 Tab 停靠点', gridState.rows === 6 && gridState.cells === 42 && gridState.tabStops === 1, gridState)
     check('日历打开后焦点在面板内', gridState.inside, gridState)
+    check('选中历史日期时不会将今天快捷项误标为选中',
+      await page.locator('.ob-rem-cal-quickbtn[aria-pressed="true"]').count() === 0)
     await page.keyboard.press('ArrowRight')
     const movedIso = await page.evaluate(() => document.activeElement && document.activeElement.getAttribute('data-iso'))
     check('方向键移动日历焦点', movedIso !== gridState.iso, { from: gridState.iso, to: movedIso })
@@ -712,6 +866,12 @@ async function main() {
     check('目标菜单提供待安排、相对日期与选择日期入口',
       menuState.role === 'menu' && menuState.labels.length === 5 && menuState.labels[0] === 'Inbox' && menuState.labels[4] === 'Pick a date', menuState)
     check('目标菜单标记当前选择', menuState.checked.length === 1 && menuState.checked[0] === 'Inbox', menuState)
+    await page.getByRole('menuitem', { name: 'Pick a date' }).click()
+    check('未安排任务的目标日历聚焦今天且没有预选日期', await page.evaluate(() => (
+      document.activeElement?.getAttribute('aria-current') === 'date'
+      && document.querySelector('.ob-rem-cal [aria-pressed="true"]') === null
+    )))
+    await page.keyboard.press('Escape')
     await page.keyboard.press('Escape')
 
     // 8) A dated task can go back to the Inbox.
